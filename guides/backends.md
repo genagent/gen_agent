@@ -38,7 +38,11 @@ Four callbacks are optional. The server checks each one with
   the session. Required for `prompt/3` checkpoints to succeed.
 - `update_session/2` folds a successful turn's terminal data into the
   session.
-- `resume_session/2` is reserved. GenAgent does not call it.
+- `resume_session/2` opens a previously persisted session. When the host
+  passes a session ID as `resume: id` to `GenAgent.start_agent/2`, GenAgent
+  calls this callback with the ID and the backend options returned by
+  `init_agent/1`. If the callback is absent, startup fails with
+  `{:error, {:backend_start_failed, {:resume_unsupported, backend}}}`.
 
 ### The event stream
 
