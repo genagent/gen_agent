@@ -227,6 +227,51 @@ defmodule GenAgent.Backends.OpenAIHTTPTest do
     Errors.assert_invalid_response(reason, :openai, "oops")
   end
 
+  defp reply_hello do
+    reply_json(200, %{
+      id: "resp_test",
+      status: "completed",
+      output: [%{type: "message", content: [%{type: "output_text", text: "hello"}]}]
+    })
+  end
+
+  test "a nil receive timeout is left to Req" do
+    reply_hello()
+
+    {:ok, session} = OpenAI.start_session(api_key: "test-key", receive_timeout: nil)
+    assert {:ok, _, _} = OpenAI.prompt(session, "ping")
+    assert_receive {:req_request, request}
+    refute Map.has_key?(request.options, :receive_timeout)
+  end
+
+  test "api_key: false sends the environment key" do
+    reply_hello()
+    previous = System.get_env("OPENAI_API_KEY")
+    System.put_env("OPENAI_API_KEY", "env-key")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("OPENAI_API_KEY", previous),
+        else: System.delete_env("OPENAI_API_KEY")
+    end)
+
+    {:ok, session} = OpenAI.start_session(api_key: false)
+    assert {:ok, _, _} = OpenAI.prompt(session, "ping")
+    assert_receive {:req_request, request}
+    assert Req.Request.get_header(request, "authorization") == ["Bearer env-key"]
+  end
+
+  test "only an omitted http_fn selects the default transport" do
+    reply_hello()
+
+    assert OpenAI.start_session(api_key: "test-key", http_fn: nil) ==
+             {:error, {:invalid_option, :http_fn, nil}}
+
+    {:ok, session} = OpenAI.start_session(api_key: "test-key")
+    assert {:ok, _, _} = OpenAI.prompt(session, "ping")
+    assert_receive {:req_request, _request}
+  end
+
   defp reply_json(status, body) do
     Process.put(
       {Adapter, :reply},
