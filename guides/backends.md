@@ -292,7 +292,6 @@ does not establish the value.
 | Checkpoints (`prompt/3`) | Yes, from `system`, `result`, or `error` events | Yes, from `thread.started`, `turn.completed`, `turn.failed`, and `error` events | No | No |
 | Text as deltas | Yes, with `:include_partial_messages` (on by default) | No. One `:text` per completed message, with `message_boundary: true` | No. Text only on `:result` | No. Text only on `:result` |
 | Tool events | `:tool_use` and `:tool_result` from CLI content blocks | `:tool_use` and `:tool_result` from completed items | None | None |
-| Usage keys | `:input_tokens`, `:output_tokens` | `:input_tokens`, `:output_tokens`, `:cached_input_tokens` | `:input_tokens`, `:output_tokens` | `:input_tokens`, `:output_tokens`, `:total_tokens`, `:reasoning_tokens` |
 | Unknown options | Ignored by the wrapper; `no_session_persistence: true` is rejected | Rejected with `{:unsupported_option, key}` | Ignored | Ignored |
 | Credentials at start | Not checked | Not checked | `{:error, :missing_api_key}` without a key, unless a one-arity `:http_fn` is set | `{:error, :missing_api_key}` without a key, unless a one-arity `:http_fn` is set |
 | Cancellation of the underlying process | Default Port runner closes pipes and sends no signal; `ClaudeWrapper.Runner.Forcola` kills the process group | Default Port runner closes the port and sends no signal; `CodexWrapper.Runner.Forcola` kills the process group | Request runs in the prompt task; provider-side cancellation not documented | Request runs in the prompt task; provider-side cancellation not documented |
@@ -346,9 +345,9 @@ does not establish the value.
   completed `mcp_tool_call`, `command_execution`, and `file_change`
   items, and ignores `item.started` and `item.updated`. Neither HTTP
   backend sends tool definitions.
-- **Usage.** On Claude, cost is on the `:result` data as `:cost_usd`,
-  not on the `:usage` event. On OpenAI, `:reasoning_tokens` comes from
-  `usage.output_tokens_details.reasoning_tokens`.
+- **Usage.** All four backends use the keys described in `GenAgent.Event`.
+  Claude includes provider-reported `:cost_usd`. OpenAI also reports
+  `:total_tokens`, and Codex emits per-turn deltas from cumulative usage.
 - **Errors.** Claude emits `:error` for CLI `error` events and for
   `result` events with `is_error` or an `error` subtype. Only the
   failed `result` case builds a map reason with `:provider`, `:subtype`,

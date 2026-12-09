@@ -1,5 +1,22 @@
 # Upgrading GenAgent
 
+## Unreleased: normalized backend usage
+
+Claude CLI and Anthropic now include cache reads and writes in
+`:input_tokens` in both `:usage` events and `GenAgent.Response.usage`.
+Update accounting code that adds cache counts to the input total. To recover
+the previous uncached count, subtract `:cached_input_tokens` and
+`:cache_write_input_tokens` from `:input_tokens`, treating absent subsets
+as zero.
+
+Claude can now emit a usage map with only `:cost_usd` when the result
+reports a cost and supplies no token counters. Check for the specific token
+keys you need before reading them from the usage map.
+
+Anthropic's `:cache_read_input_tokens` and `:cache_creation_input_tokens`
+are now `:cached_input_tokens` and `:cache_write_input_tokens`.
+OpenAI's `:reasoning_tokens` is now `:reasoning_output_tokens`.
+
 ## 0.11: removed public surface
 
 Core 0.11 removes public API that had no production caller in Ensemble, the
