@@ -69,23 +69,42 @@ defmodule GenAgent.Backends.Claude.RecordingReplayTest do
       assert Enum.join(texts) == Enum.join(expected_texts)
       assert_scenario(context.scenario, parsed, events, texts)
 
-      # Normalized usage omits the recorded cache token fields and adds the
-      # last call's context size and the model window.
-      usage = %{
-        input_tokens: result.data["usage"]["input_tokens"],
-        output_tokens: result.data["usage"]["output_tokens"]
-      }
-
+      usage = expected_usage(context.scenario, result.data)
       usage_event = Enum.at(events, -2).data
-      assert Map.take(usage_event, [:input_tokens, :output_tokens]) == usage
+      assert Map.drop(usage_event, [:context_tokens, :context_window]) == usage
       assert is_integer(usage_event.context_tokens) and usage_event.context_tokens > 0
 
       windows = for {_model, entry} <- result.data["modelUsage"], do: entry["contextWindow"]
       assert usage_event.context_window in windows
-      assert is_integer(result.data["usage"]["cache_read_input_tokens"])
-      assert is_integer(result.data["usage"]["cache_creation_input_tokens"])
       assert_terminal(List.last(events), result.data, usage, init.data["model"])
     end
+  end
+
+  defp expected_usage("subagent", raw) do
+    %{
+      input_tokens: 82_458,
+      cached_input_tokens: 56_721,
+      cache_write_input_tokens: 25_709,
+      output_tokens: 740,
+      reasoning_output_tokens: 526,
+      cost_usd: raw["total_cost_usd"]
+    }
+  end
+
+  defp expected_usage(_scenario, raw) do
+    recorded_usage = raw["usage"]
+    reads = recorded_usage["cache_read_input_tokens"]
+    writes = recorded_usage["cache_creation_input_tokens"]
+
+    %{
+      input_tokens: recorded_usage["input_tokens"] + reads + writes,
+      cached_input_tokens: reads,
+      cache_write_input_tokens: writes,
+      output_tokens: recorded_usage["output_tokens"],
+      reasoning_output_tokens:
+        get_in(recorded_usage, ["output_tokens_details", "thinking_tokens"]),
+      cost_usd: raw["total_cost_usd"]
+    }
   end
 
   defp assert_terminal(%{kind: :error, data: data}, raw, usage, model) do
@@ -141,6 +160,7 @@ defmodule GenAgent.Backends.Claude.RecordingReplayTest do
     # User text is filtered; the Agent call and return survive.
     assert nested |> EventTranslator.translate_stream() |> Enum.to_list() == []
     assert Enum.find(events, &(&1.kind == :tool_use)).data["name"] == "Agent"
+    assert Enum.find(events, &(&1.kind == :usage)).data.context_tokens == 31_229
   end
 
   defp assert_scenario("json-schema", parsed, events, texts) do
@@ -178,6 +198,7 @@ defmodule GenAgent.Backends.Claude.RecordingReplayTest do
     # context is the second call's 8 + 30,304 + 191 prompt tokens.
     assert usage.context_tokens == 30_503
     assert usage.context_window == 200_000
-    assert usage.input_tokens == 18
+    assert usage.input_tokens == 60_817
+    assert usage.reasoning_output_tokens == 133
   end
 end

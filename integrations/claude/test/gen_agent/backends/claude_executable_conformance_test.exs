@@ -89,7 +89,7 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
     assert {:ok, first} = GenAgent.ask(name, "first prompt")
     assert first.text == "fixture-reply"
     assert first.session_id == "fixture-session"
-    assert first.usage == %{input_tokens: 3, output_tokens: 2}
+    assert first.usage == %{input_tokens: 3, output_tokens: 2, cost_usd: 0.001}
 
     assert Enum.map(first.events, & &1.kind) ==
              [:session, :text, :text, :tool_use, :tool_result, :usage, :result]

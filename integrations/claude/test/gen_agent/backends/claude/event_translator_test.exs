@@ -158,6 +158,7 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
         })
 
       assert [
+               %Event{kind: :usage, data: %{cost_usd: 0.02}},
                %Event{
                  kind: :result,
                  data: %{
@@ -183,6 +184,52 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
                %Event{kind: :usage, data: %{input_tokens: 10, output_tokens: 3}},
                %Event{kind: :result}
              ] = EventTranslator.translate(event)
+    end
+
+    test "sums per-model counters across models" do
+      event =
+        stream_event("result", %{
+          "usage" => %{"input_tokens" => 1},
+          "modelUsage" => %{
+            "main" => %{"inputTokens" => 2, "cacheReadInputTokens" => 9, "outputTokens" => 7},
+            "helper" => %{
+              "inputTokens" => 3,
+              "cacheReadInputTokens" => 5,
+              "cacheCreationInputTokens" => 4,
+              "outputTokens" => 5,
+              "thinkingTokens" => 2
+            }
+          }
+        })
+
+      assert [%Event{kind: :usage, data: usage}, %Event{kind: :result}] =
+               EventTranslator.translate(event)
+
+      assert usage == %{
+               input_tokens: 23,
+               cached_input_tokens: 14,
+               cache_write_input_tokens: 4,
+               output_tokens: 12,
+               reasoning_output_tokens: 2
+             }
+    end
+
+    test "omits total input when uncached input is missing" do
+      for payload <- [
+            %{"usage" => %{"cache_read_input_tokens" => 7, "cache_creation_input_tokens" => 3}},
+            %{
+              "usage" => %{"input_tokens" => 1},
+              "modelUsage" => %{
+                "main" => %{"inputTokens" => 1, "cacheReadInputTokens" => 7},
+                "helper" => %{"cacheCreationInputTokens" => 3}
+              }
+            }
+          ] do
+        assert [%Event{kind: :usage, data: usage}, %Event{kind: :result}] =
+                 EventTranslator.translate(stream_event("result", payload))
+
+        assert usage == %{cached_input_tokens: 7, cache_write_input_tokens: 3}
+      end
     end
 
     test "does not emit a :usage event when token counts are absent" do
@@ -295,7 +342,10 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
     test "falls back to cost_usd when total_cost_usd is absent" do
       event = stream_event("result", %{"result" => "ok", "cost_usd" => 0.05})
 
-      assert [%Event{kind: :result, data: %{cost_usd: 0.05}}] =
+      assert [
+               %Event{kind: :usage, data: %{cost_usd: 0.05}},
+               %Event{kind: :result, data: %{cost_usd: 0.05}}
+             ] =
                EventTranslator.translate(event)
     end
   end
