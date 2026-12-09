@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+emit_noise() {
+  head -c 262144 /dev/zero | tr '\000' 'x' >&2
+  printf '\n' >&2
+}
+
 fixture_dir=$(cd "$(dirname "$0")" && pwd)
 corpus="$fixture_dir/codex/0.157.1"
 mode=fresh
@@ -25,11 +30,14 @@ if [ "$mode" = resume ]; then
       019[aA]0000-0000-7000-8000-000000000000)
       case "$prompt" in
         secret) printf '%s\n' 'secret-stderr-value' >&2 ;;
-        noisy) head -c 262144 /dev/zero | tr '\000' 'x' >&2; printf '\n' >&2 ;;
+        noisy) emit_noise ;;
         started) printf '%s\n' '{"type":"turn.started"}' ;;
       esac
       cat "$fixture_dir/codex/0.174.0/missing-resume.jsonl"
       cat "$fixture_dir/codex/0.174.0/missing-resume.stderr" >&2
+      if [ "$prompt" = noisy_tail ]; then
+        emit_noise
+      fi
       if [ "$prompt" = succeeds ]; then
         cat "$corpus/resume-followup.jsonl"
         exit 0

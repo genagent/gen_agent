@@ -202,7 +202,15 @@ defmodule GenAgent.Backends.CodexExecutableConformanceTest do
 
     # Exceed the pipe buffer so a classifier that stops reading after 8 KiB
     # cannot silently truncate the forwarded stream.
-    assert File.read!(stderr) == String.duplicate("x", 256 * 1024) <> "\n" <> diagnostic
+    noise = String.duplicate("x", 256 * 1024) <> "\n"
+    assert File.read!(stderr) == noise <> diagnostic
+
+    noisy_tail = ExecResume.prompt(resume, "noisy_tail")
+
+    assert [%StreamError{reason: {:session_not_found, @missing_id}}] =
+             Enum.to_list(ResumeStream.stream(noisy_tail, config, @missing_id, find_executable))
+
+    assert File.read!(stderr) == diagnostic <> noise
   end
 
   test "capture removes its own marker and sweeps stale markers", context do
