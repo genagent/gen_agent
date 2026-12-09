@@ -4,6 +4,25 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.7.0](https://github.com/genagent/gen_agent/compare/gen_agent_anthropic-v0.6.0...gen_agent_anthropic-v0.7.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **anthropic:** input_tokens includes cache reads and writes, and cache subsets use normalized keys.
+
+### Features
+
+* **anthropic:** describe backend options with options_schema/0 ([0c3e44b](https://github.com/genagent/gen_agent/commit/0c3e44b30707125947606ea1554b3c9ee214852d)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+* **anthropic:** normalize cache usage counters ([c34539d](https://github.com/genagent/gen_agent/commit/c34539d78acca0bf9629c08393dccfba06ecc39e)), closes [#583](https://github.com/genagent/gen_agent/issues/583)
+* **anthropic:** share option checks through check_options/1 ([1d3c6c2](https://github.com/genagent/gen_agent/commit/1d3c6c282f8a84023177171442fa150330adc92b)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.12 ([#570](https://github.com/genagent/gen_agent/issues/570)) ([46845ea](https://github.com/genagent/gen_agent/commit/46845eaee74930d8adcaa284b90d4fe6ae83e5e5))
+* **adapters:** admit core 0.13 ([b8feac1](https://github.com/genagent/gen_agent/commit/b8feac10d9b1d57338047000dbfba1f487c67148))
+
 ## [0.6.0](https://github.com/genagent/gen_agent/compare/gen_agent_anthropic-v0.5.3...gen_agent_anthropic-v0.6.0) (2026-10-28)
 
 
