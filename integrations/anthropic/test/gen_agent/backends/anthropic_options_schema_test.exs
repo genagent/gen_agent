@@ -42,6 +42,14 @@ defmodule GenAgent.Backends.AnthropicOptionsSchemaTest do
   defp outcome({:ok, _session}), do: :ok
   defp outcome(error), do: error
 
+  test "marks exactly the credential-carrying options as secret and sensitive" do
+    schema = Anthropic.options_schema()
+    secret_options = for {name, %{secret: true}} <- schema, do: name
+
+    assert Enum.sort(secret_options) == [:api_key, :headers, :request_fields]
+    assert Enum.all?(secret_options, &schema[&1].sensitive)
+  end
+
   test "describes exactly the keys start_session/1 accepts" do
     keys = Keyword.keys(Anthropic.options_schema())
 
@@ -94,9 +102,26 @@ defmodule GenAgent.Backends.AnthropicOptionsSchemaTest do
              [:api_key, :base_url, :finch, :headers, :http_fn, :request_fields]
   end
 
+  test "check_options/1 redacts individual secret values and malformed lists" do
+    for key <- [:api_key, :headers, :request_fields] do
+      value = {:example, "credential"}
+
+      assert Anthropic.check_options([{key, value}]) ==
+               {:error, {:invalid_option, key, :invalid}}
+
+      assert Anthropic.check_options([{key, value}, :malformed]) ==
+               {:error, {:invalid_options, [{key, :invalid}, :malformed]}}
+    end
+  end
+
   # The helper is absent from older supported core versions.
   if Code.ensure_loaded?(GenAgent.Backend) and
        function_exported?(GenAgent.Backend, :validate_options, 2) do
+    test "core validate_options/2 redacts secret values" do
+      assert GenAgent.Backend.validate_options(Anthropic, api_key: {:example, "credential"}) ==
+               {:error, {:invalid_option, :api_key, :invalid}}
+    end
+
     test "core validate_options/2 agrees with start_session/1" do
       for {opts, _accepted?} <- @cases do
         opts = stubbed(opts)
