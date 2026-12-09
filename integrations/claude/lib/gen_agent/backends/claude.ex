@@ -32,7 +32,10 @@ defmodule GenAgent.Backends.Claude do
       tests; production code should leave this alone.
 
   `options_schema/0` describes every accepted key for hosts, marking the
-  session-managed ones `internal: true`.
+  session-managed ones `internal: true` and those that affect endpoints,
+  credentials, executed code, files or permissions `sensitive: true`.
+  `check_options/1` runs the same checks as `start_session/1` without
+  starting a session. `:stream_fn`, when given, must be a 2-arity function.
 
   ## Session continuation
 
@@ -81,6 +84,22 @@ defmodule GenAgent.Backends.Claude do
 
   @impl GenAgent.Backend
   def start_session(opts) do
+    with :ok <- check_options(opts) do
+      {stream_fn, opts} = Keyword.pop(opts, :stream_fn, &ClaudeWrapper.stream/2)
+
+      {:ok,
+       %__MODULE__{
+         opts: opts |> normalize_system_prompt() |> normalize_opts(),
+         stream_fn: stream_fn
+       }}
+    end
+  end
+
+  # Older supported core versions do not declare this optional callback.
+  if {:check_options, 1} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  def check_options(opts) do
     cond do
       not Keyword.keyword?(opts) ->
         {:error, {:invalid_options, opts}}
@@ -89,16 +108,7 @@ defmodule GenAgent.Backends.Claude do
         {:error, {:unsupported_option, :no_session_persistence}}
 
       true ->
-        {stream_fn, opts} = Keyword.pop(opts, :stream_fn, &ClaudeWrapper.stream/2)
-
-        with :ok <- validate_opts(opts),
-             {:ok, opts} <- normalize_system_prompt(opts) do
-          {:ok,
-           %__MODULE__{
-             opts: normalize_opts(opts),
-             stream_fn: stream_fn
-           }}
-        end
+        with :ok <- validate_opts(opts), do: check_system_prompt(opts)
     end
   end
 
@@ -176,6 +186,39 @@ defmodule GenAgent.Backends.Claude do
   # Set by the backend or the host, never by users.
   @internal_opts [:stream_fn, :resume, :session_id, :continue_session, :no_session_persistence]
 
+  # Affect endpoints, credentials, code that runs, files accessed or permissions.
+  @sensitive_opts [
+    :binary,
+    :working_dir,
+    :cwd,
+    :env,
+    :debug_file,
+    :system_prompt_file,
+    :append_system_prompt_file,
+    :permission_mode,
+    :permission_prompt_tool,
+    :dangerously_skip_permissions,
+    :tools,
+    :allowed_tools,
+    :disallowed_tools,
+    :add_dir,
+    :mcp_config,
+    :strict_mcp_config,
+    :betas,
+    :files,
+    :plugin_dirs,
+    :plugin_urls,
+    :agent,
+    :agents_json,
+    :setting_sources,
+    :settings,
+    :bare,
+    :safe_mode,
+    :hermetic,
+    :from_pr,
+    :worktree
+  ]
+
   @option_docs [
     binary: "Path to the Claude CLI, or :bundled.",
     working_dir: "Directory the CLI runs in.",
@@ -247,7 +290,16 @@ defmodule GenAgent.Backends.Claude do
   def options_schema do
     Enum.map(@option_docs, fn {name, doc} ->
       {type, values} = option_type(name)
-      {name, %{type: type, values: values, doc: doc, internal: name in @internal_opts}}
+
+      {name,
+       %{
+         type: type,
+         values: values,
+         doc: doc,
+         internal: name in @internal_opts,
+         nullable: name != :stream_fn,
+         sensitive: name in @sensitive_opts
+       }}
     end)
   end
 
@@ -320,8 +372,10 @@ defmodule GenAgent.Backends.Claude do
                 ]
 
   # Every key start_session/1 accepts; options_schema/0 must describe each.
+  @accepted_opts [:stream_fn | @known_opts]
+
   @doc false
-  def __option_keys__, do: [:stream_fn | @known_opts]
+  def __option_keys__, do: @accepted_opts
 
   defp option_type(:binary), do: {[:string, :atom], [:bundled]}
   defp option_type(:worktree), do: {[:boolean, :string], nil}
@@ -330,7 +384,7 @@ defmodule GenAgent.Backends.Claude do
   defp option_type(:effort), do: {:atom, @efforts}
   defp option_type(:input_format), do: {:atom, @input_formats}
   defp option_type(:output_format), do: {:atom, @output_formats}
-  defp option_type(:env), do: {[:map, :list], nil}
+  defp option_type(:env), do: {[:string_pairs, :map], nil}
   defp option_type(:max_budget_usd), do: {:number, nil}
   defp option_type(:stream_fn), do: {:any, nil}
 
@@ -351,9 +405,10 @@ defmodule GenAgent.Backends.Claude do
     end)
   end
 
-  defp validate_opt(key, _value) when key not in @known_opts,
+  defp validate_opt(key, _value) when key not in @accepted_opts,
     do: {:error, {:unknown_option, key}}
 
+  defp validate_opt(:stream_fn, v), do: check(:stream_fn, v, is_function(v, 2))
   defp validate_opt(_key, nil), do: :ok
 
   defp validate_opt(:binary, v), do: check(:binary, v, v == :bundled or is_binary(v))
@@ -422,21 +477,33 @@ defmodule GenAgent.Backends.Claude do
   defp check(_key, _value, true), do: :ok
   defp check(key, value, false), do: {:error, {:invalid_option, key, value}}
 
-  defp normalize_system_prompt(opts) do
-    present = Enum.filter([:system_prompt, :system, :instructions], &Keyword.has_key?(opts, &1))
+  @system_prompt_keys [:system_prompt, :system, :instructions]
+
+  defp check_system_prompt(opts) do
+    present = Enum.filter(@system_prompt_keys, &Keyword.has_key?(opts, &1))
 
     case Enum.uniq(Enum.map(present, &Keyword.fetch!(opts, &1))) do
-      [_first, _second | _] ->
-        {:error, {:conflicting_options, present}}
+      [_first, _second | _] -> {:error, {:conflicting_options, present}}
+      _ -> :ok
+    end
+  end
 
-      _ ->
+  # Assumes check_system_prompt/1 passed, so every present value is the same.
+  defp normalize_system_prompt(opts) do
+    case Enum.filter(@system_prompt_keys, &Keyword.has_key?(opts, &1)) do
+      [] ->
+        opts
+
+      [first | _] = present ->
         Enum.each(present -- [:system_prompt], fn alias_key ->
           Logger.warning("#{inspect(alias_key)} is deprecated; use :system_prompt")
         end)
 
-        value = if present == [], do: nil, else: Keyword.fetch!(opts, hd(present))
-        opts = Keyword.drop(opts, [:system, :instructions])
-        {:ok, if(present == [], do: opts, else: Keyword.put(opts, :system_prompt, value))}
+        value = Keyword.fetch!(opts, first)
+
+        opts
+        |> Keyword.drop([:system, :instructions])
+        |> Keyword.put(:system_prompt, value)
     end
   end
 
