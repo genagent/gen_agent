@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Every turn that reports `thread.started` now begins with a nonterminal
+  `:session` event carrying `session_id` (the thread id), so a host learns
+  the id before the turn ends. `thread.started` was filtered before. The
+  order of the other events is unchanged. Update consumers that match exact
+  event lists, read `hd(response.events)` or assume the first event is
+  `:text`. The event also counts against `:max_events_per_turn` and
+  `:max_event_bytes_per_turn`, so a turn at a limit retains one fewer later
+  event. A `thread.started` without a non-empty string `thread_id` is
+  ignored.
 * Upgrade to `codex_wrapper ~> 0.10.0`. Fresh and resumed turns pass `-`
   as the final CLI argument and deliver prompts through stdin. Update custom
   runners and CLI shims that read prompts from argv. The bundled runners

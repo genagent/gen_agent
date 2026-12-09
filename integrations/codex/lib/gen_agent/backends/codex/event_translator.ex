@@ -7,9 +7,10 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
 
   ## Event mapping
 
-    * `thread.started` -- captured for `thread_id` and model if present;
-      no GenAgent event emitted directly. The captured id is threaded
-      into the final `:result` event as `session_id`.
+    * `thread.started` -- emits `:session` with the `thread_id` as
+      `session_id`, so the ID is known before the turn ends. The ID is
+      also threaded into the final `:result` event as `session_id`, and
+      a model, if present, is captured for it.
     * `turn.started` -- captures model if present; otherwise filtered.
     * `item.completed` with `item.type == "agent_message"` -- emits a
       `:text` event with the item's text content and a message boundary.
@@ -190,8 +191,14 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
   defp translate_event(
          %JsonLineEvent{event_type: "thread.started", data: %{"thread_id" => id} = data},
          state
-       ) do
-    {[], %{state | thread_id: id, model: reported_model(data) || state.model}}
+       )
+       when is_binary(id) and id != "" do
+    {session_events(id), %{state | thread_id: id, model: reported_model(data) || state.model}}
+  end
+
+  # An unusable thread ID neither emits :session nor replaces a known ID.
+  defp translate_event(%JsonLineEvent{event_type: "thread.started", data: data}, state) do
+    {[], %{state | model: reported_model(data) || state.model}}
   end
 
   defp translate_event(%JsonLineEvent{event_type: "turn.started", data: data}, state) do
@@ -375,6 +382,8 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
 
   defp reported_model(%{"model" => model}) when is_binary(model) and model != "", do: model
   defp reported_model(_), do: nil
+
+  defp session_events(id), do: [Event.new(:session, %{session_id: id})]
 
   defp drop_nil_values(map) do
     map

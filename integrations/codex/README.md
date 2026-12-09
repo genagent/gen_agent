@@ -103,7 +103,18 @@ The backend uses `CodexWrapper.Exec.stream/2` and
 `CodexWrapper.ExecResume.stream/2`. `handle_stream_event/2` receives
 normalized events as they arrive while `ask/3` returns the
 completed turn. `thread.started` supplies the ID used by the next
-turn's `exec resume` command.
+turn's `exec resume` command, and is reported at once as `session_id` on
+a `:session` event: pass it on from `handle_stream_event/2` to resume a
+turn that is interrupted or times out.
+
+**Migration note.** Turns now begin with this nonterminal `:session` event
+(`thread.started` used to be filtered). The order of the other events is
+unchanged, but consumers that match exact event lists, read
+`hd(response.events)` or assume the first event is `:text` must account for
+it. It also counts against `:max_events_per_turn` and
+`:max_event_bytes_per_turn`, so a turn at a limit retains one fewer later
+event. A `thread.started` without a non-empty string `thread_id` emits
+nothing.
 
 ## Backend options
 
@@ -288,7 +299,7 @@ Codex CLI's NDJSON output is translated into `GenAgent.Event` values by
 
 | Codex event | GenAgent event |
 |---|---|
-| `thread.started` | captured for `thread_id`, then filtered |
+| `thread.started` | `:session` with `thread_id` as `session_id` |
 | `turn.started` | filtered |
 | `item.completed` (`agent_message`) | `:text` |
 | `item.completed` (`tool_call`) | `:tool_use` |

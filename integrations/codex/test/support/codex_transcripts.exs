@@ -34,7 +34,12 @@ defmodule GenAgent.CodexTranscripts do
   def expected("failure") do
     data = List.last(load("failure")).data
     item = Enum.at(load("failure"), 1).data["item"]
-    [{:tool_result, item}, {:error, %{reason: expected_error(data["error"]), data: data}}]
+
+    [
+      {:session, %{session_id: thread_id("failure")}},
+      {:tool_result, item},
+      {:error, %{reason: expected_error(data["error"]), data: data}}
+    ]
   end
 
   def expected(name) do
@@ -55,7 +60,8 @@ defmodule GenAgent.CodexTranscripts do
       reasoning_output_tokens: 0
     }
 
-    messages(name) ++
+    [{:session, %{session_id: thread_id(name)}}] ++
+      messages(name) ++
       [
         {:usage, Map.put(usage, :context_tokens, input)},
         {:result, %{session_id: thread_id(name), usage_total: usage}}

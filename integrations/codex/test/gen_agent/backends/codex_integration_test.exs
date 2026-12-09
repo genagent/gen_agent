@@ -48,6 +48,11 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
     @impl true
     def handle_stream_event(event, %State{} = state) do
       if state.observer, do: send(state.observer, {:stream_event, event.kind})
+
+      with %{kind: :session, data: %{session_id: id}} <- event,
+           pid when is_pid(pid) <- state.observer,
+           do: send(pid, {:session_id, id})
+
       %{state | stream_events: state.stream_events ++ [event]}
     end
   end
@@ -233,6 +238,7 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
       refute Map.has_key?(response.terminal.data, :text)
 
       assert Enum.map(response.events, & &1.kind) == [
+               :session,
                :text,
                :tool_use,
                :tool_result,
@@ -241,7 +247,8 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
                :result
              ]
 
-      assert stream_kinds(name) == [:text, :tool_use, :tool_result, :text, :usage, :result]
+      assert stream_kinds(name) ==
+               [:session, :text, :tool_use, :tool_result, :text, :usage, :result]
     end
 
     test ":final_message returns only the final agent message, so JSON after commentary parses" do
@@ -258,6 +265,7 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
 
       # Every message still streams and is retained; only the terminal text differs.
       assert Enum.map(response.events, & &1.kind) == [
+               :session,
                :text,
                :tool_use,
                :tool_result,
@@ -272,7 +280,9 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
                @final_json
              ]
 
-      assert stream_kinds(name) == [:text, :tool_use, :tool_result, :text, :usage, :result]
+      assert stream_kinds(name) ==
+               [:session, :text, :tool_use, :tool_result, :text, :usage, :result]
+
       assert response.terminal.data.text == @final_json
     end
 
@@ -427,7 +437,7 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
       assert {:ok, response} = GenAgent.ask(name, "ping")
       assert response.text == "pong"
       assert response.session_id == "thread-101"
-      assert Enum.map(response.events, & &1.kind) == [:text, :usage, :result]
+      assert Enum.map(response.events, & &1.kind) == [:session, :text, :usage, :result]
       assert response.usage == %{input_tokens: 10, output_tokens: 2, context_tokens: 10}
     end
 
@@ -486,6 +496,48 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
       assert_receive {:exec_call, "fail", nil}
       assert {:ok, _} = GenAgent.ask(name, "next")
       assert_receive {:exec_call, "next", "failed-thread"}
+    end
+
+    test "the host learns the session ID of a turn interrupted before its result" do
+      [started | _] = Transcripts.load("success")
+      session_id = started.data["thread_id"]
+
+      exec_fn = fn _prompt, _session ->
+        {:ok,
+         Stream.concat(
+           [started],
+           Stream.map([:wait], fn _ ->
+             Process.sleep(30_000)
+             event("turn.completed", %{})
+           end)
+         )}
+      end
+
+      name = start_codex_agent(exec_fn, observer: self())
+      assert {:ok, ref} = GenAgent.tell(name, "hold")
+      assert_receive {:session_id, ^session_id}
+      assert {:ok, :accepted} = GenAgent.interrupt_request(name, ref)
+      assert {:error, :interrupted} = GenAgent.poll(name, ref)
+    end
+
+    test "repeated identical thread IDs are accepted and a conflicting one fails the turn" do
+      exec_fn = fn prompt, _session ->
+        second = if prompt == "conflict", do: "thread-b", else: "thread-a"
+
+        {:ok,
+         [
+           event("thread.started", %{"thread_id" => "thread-a"}),
+           event("thread.started", %{"thread_id" => second}),
+           event("turn.completed", %{})
+         ]}
+      end
+
+      name = start_codex_agent(exec_fn)
+      assert {:ok, response} = GenAgent.ask(name, "same")
+      assert response.session_id == "thread-a"
+      assert Enum.count(response.events, &(&1.kind == :session)) == 2
+
+      assert {:error, _reason} = GenAgent.ask(name, "conflict")
     end
 
     test "thread.started checkpoint survives an interrupted Codex stream" do
@@ -652,10 +704,10 @@ defmodule GenAgent.Backends.CodexIntegrationTest do
       assert response.session_id == "t-mcp"
 
       assert Enum.map(response.events, & &1.kind) ==
-               [:tool_use, :tool_result, :text, :usage, :result]
+               [:session, :tool_use, :tool_result, :text, :usage, :result]
 
       assert Enum.map(GenAgent.status(name).agent_state.stream_events, & &1.kind) ==
-               [:tool_use, :tool_result, :text, :usage, :result]
+               [:session, :tool_use, :tool_result, :text, :usage, :result]
     end
 
     test "a large command output fits the default captured event byte limit once" do
