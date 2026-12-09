@@ -35,9 +35,14 @@ if [ "$mode" = resume ]; then
       esac
       cat "$fixture_dir/codex/0.174.0/missing-resume.jsonl"
       cat "$fixture_dir/codex/0.174.0/missing-resume.stderr" >&2
-      if [ "$prompt" = noisy_tail ]; then
-        emit_noise
-      fi
+      case "$prompt" in
+        noisy_tail) emit_noise ;;
+        held_stderr)
+          emit_noise
+          # Keep only stderr open in a descendant after the CLI exits.
+          sleep 2 </dev/null >/dev/null &
+          ;;
+      esac
       if [ "$prompt" = succeeds ]; then
         cat "$corpus/resume-followup.jsonl"
         exit 0

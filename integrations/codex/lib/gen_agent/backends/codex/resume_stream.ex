@@ -9,7 +9,8 @@ defmodule GenAgent.Backends.Codex.ResumeStream do
   @tool_paths ~w(/bin/bash /usr/bin/head /usr/bin/grep /bin/cat /usr/bin/tee /bin/sh /bin/mkdir)
 
   # Keep the CLI as the runner's target PID. BSD head can read past the prefix,
-  # so classify a copy and drain it before announcing that stderr is complete.
+  # so classify a copy. Publish before draining it, since a descendant may
+  # hold stderr open. The drain keeps tee forwarding without a broken pipe.
   @launch """
   marker=$1
   expected=$2
@@ -22,12 +23,11 @@ defmodule GenAgent.Backends.Codex.ResumeStream do
   exec "$@" 2> >(
     "$tee" >(
       if "$head" -c 8192 | "$grep" -aFix -- "$expected" >/dev/null; then
-        flag=1
+        printf 1 >&3
       else
-        flag=0
+        printf 0 >&3
       fi
       "$cat" >/dev/null
-      printf %s "$flag" >&3
     ) >&2
   ) 3>&-
   """
