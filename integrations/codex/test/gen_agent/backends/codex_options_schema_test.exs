@@ -3,24 +3,130 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
 
   alias GenAgent.Backends.Codex
 
+  # {options, whether they are accepted}
+  @cases [
+    {[], true},
+    {[model: "m", sandbox: :read_only, approval_policy: :never], true},
+    {[binary: "codex", timeout: 1, idle_timeout_ms: 1, working_dir: "/tmp"], true},
+    {[env: [{"A", "1"}]], true},
+    {[env: %{"A" => false}], true},
+    {[images: ["a.png"], config_overrides: [], full_auto: false], true},
+    {[exec_fn: &__MODULE__.exec/2, response_text: :final_message], true},
+    {[ephemeral: false, verbose: nil], true},
+    {[model: 1], false},
+    {[timeout: 0], false},
+    {[sandbox: "read_only"], false},
+    {[approval_policy: :always], false},
+    {[response_text: :last], false},
+    {[full_auto: "yes"], false},
+    {[images: [:a]], false},
+    {[env: [["A", "1"]]], false},
+    {[cwd: 1], false},
+    {[working_dir: "/tmp", cwd: 1], false},
+    {[exec_fn: nil], false},
+    {[exec_fn: &__MODULE__.exec/1], false},
+    {[ephemeral: true], false},
+    {[verbose: true], false},
+    {[cd: "/tmp"], false},
+    {[system_prompt: "s"], false},
+    {[thread_id: "t"], false},
+    {%{model: "m"}, false}
+  ]
+
+  def exec(_prompt), do: {:ok, []}
+  def exec(_prompt, _session), do: {:ok, []}
+
+  defp outcome({:ok, _session}), do: :ok
+  defp outcome(error), do: error
+
   test "describes exactly the keys start_session/1 accepts" do
     keys = Keyword.keys(Codex.options_schema())
 
     assert Enum.sort(keys) == Enum.sort(Codex.__option_keys__())
-
-    for key <- keys do
-      assert {:ok, _session} = Codex.start_session([{key, nil}])
-    end
   end
 
   test "every entry is complete" do
     for {name, spec} <- Codex.options_schema() do
-      assert %{type: type, values: values, doc: doc, internal: internal} = spec, inspect(name)
+      assert %{type: type, values: values, doc: doc} = spec, inspect(name)
+      assert %{internal: internal, nullable: nullable, sensitive: sensitive} = spec
       assert type != []
       assert is_nil(values) or :atom in List.wrap(type)
       assert doc != ""
-      assert is_boolean(internal)
+      assert Enum.all?([internal, nullable, sensitive], &is_boolean/1)
     end
+  end
+
+  test "nullable matches whether nil is accepted" do
+    for {name, %{nullable: nullable}} <- Codex.options_schema() do
+      assert Codex.check_options([{name, nil}]) == :ok == nullable, inspect(name)
+    end
+  end
+
+  test "check_options/1 and start_session/1 agree" do
+    for {opts, accepted?} <- @cases do
+      result = Codex.check_options(opts)
+
+      assert result == :ok == accepted?, inspect(opts)
+      assert outcome(Codex.start_session(opts)) == result, inspect(opts)
+    end
+  end
+
+  test "nil exec options are left out of the session" do
+    assert {:ok, session} = Codex.start_session(images: nil, config_overrides: nil)
+    assert session.exec_opts == []
+  end
+
+  test "accepts an unbounded idle timeout" do
+    assert {:ok, session} = Codex.start_session(idle_timeout_ms: :infinity)
+    assert session.config.idle_timeout_ms == :infinity
+    assert Codex.options_schema()[:idle_timeout_ms].values == [:infinity]
+    assert {:error, _} = Codex.start_session(timeout: :infinity)
+  end
+
+  describe "env entries at the runner boundary" do
+    # Runs a real port through the bundled runner.
+    defp run_with_env(env) do
+      "/bin/echo"
+      |> CodexWrapper.Runner.Port.stream_lines(["ok"], [env: env], 5_000)
+      |> Enum.to_list()
+    end
+
+    test "the runner opens a port with every kind of accepted entry" do
+      env = [
+        {"A", "b=c"},
+        {~c"B", ~c"bär"},
+        {"C", false},
+        {"D", ""}
+      ]
+
+      assert Codex.check_options(env: env) == :ok
+      assert run_with_env(env) == ["ok"]
+    end
+
+    test "rejects entries on which the runner raises" do
+      for entry <- [
+            {"A", [:invalid]},
+            {[:invalid], "x"},
+            {"A", [0xD800]},
+            {"A", [-1]},
+            {"A", [?a | "b"]},
+            {"A", <<255>>},
+            {"A", "a\0b"},
+            {"A=B", "x"},
+            {false, "x"},
+            {:a, "x"}
+          ] do
+        assert Codex.check_options(env: [entry]) ==
+                 {:error, {:invalid_option, :env, :invalid}},
+               inspect(entry)
+
+        assert catch_error(run_with_env([entry])), inspect(entry)
+      end
+    end
+  end
+
+  test "does not echo rejected environment values" do
+    assert Codex.check_options(env: "SECRET") == {:error, {:invalid_option, :env, :invalid}}
   end
 
   test "start_session/1 accepts every listed atom value" do
@@ -35,15 +141,25 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
     assert Enum.sort(internal) == [:ephemeral, :exec_fn, :verbose]
   end
 
+  test "marks options affecting code, credentials and permissions sensitive" do
+    schema = Codex.options_schema()
+
+    for name <- [:binary, :env, :config_overrides, :sandbox, :approval_policy, :working_dir] do
+      assert schema[name].sensitive, inspect(name)
+    end
+
+    refute schema[:model].sensitive
+  end
+
   # The helper is absent from older supported core versions.
   if Code.ensure_loaded?(GenAgent.Backend) and
        function_exported?(GenAgent.Backend, :validate_options, 2) do
-    test "core validates options against the schema" do
-      validate = &GenAgent.Backend.validate_options(Codex, &1)
-
-      assert validate.(sandbox: :read_only, response_text: :final_message, images: []) == :ok
-      assert validate.(sandbox: "read_only") == {:error, {:invalid_option, :sandbox, "read_only"}}
-      assert validate.(thread_id: "t") == {:error, {:unknown_option, :thread_id}}
+    test "core validate_options/2 agrees with start_session/1" do
+      for {opts, _accepted?} <- @cases do
+        assert GenAgent.Backend.validate_options(Codex, opts) ==
+                 outcome(Codex.start_session(opts)),
+               inspect(opts)
+      end
     end
   end
 end

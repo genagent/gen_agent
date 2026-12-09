@@ -54,7 +54,9 @@ defmodule GenAgent.Backends.Codex do
     * `:binary`, `:working_dir` (deprecated alias `:cwd`), `:env`, `:timeout`,
       `:idle_timeout_ms`. `:timeout` bounds the whole CLI turn;
       `:idle_timeout_ms` bounds gaps between output frames and defaults to
-      300,000 ms. Without `:timeout`, the Forcola runner uses a one-hour
+      300,000 ms; `:infinity` removes that bound. `:env` names and values are
+      strings or charlists, and a value of `false` unsets the variable.
+      Without `:timeout`, the Forcola runner uses a one-hour
       whole-run default; GenAgent's watchdog may end the turn earlier.
 
   Exec-level (forwarded to `CodexWrapper.Exec`):
@@ -127,7 +129,15 @@ defmodule GenAgent.Backends.Codex do
   system prompt and output cap options return `{:error, {:unsupported_option, key}}`.
 
   `options_schema/0` describes every accepted key for hosts, marking the
-  host- and backend-managed ones `internal: true`.
+  host- and backend-managed ones `internal: true` and those that affect
+  endpoints, credentials, executed code, files or permissions
+  `sensitive: true`.
+
+  `check_options/1` runs the same checks as `start_session/1` without
+  starting a session. Values of the wrong type return
+  `{:error, {:invalid_option, key, value}}` (`:invalid` in place of an
+  `:env` value), and `:exec_fn`, when given, must be a 2-arity function.
+  A `nil` exec-level option is treated as unset.
   """
 
   @behaviour GenAgent.Backend
@@ -164,14 +174,35 @@ defmodule GenAgent.Backends.Codex do
   @noop_keys [:ephemeral, :verbose]
   # Accepted by start_session/1 but handled before the config/exec split.
   @backend_keys [:cwd, :exec_fn, :response_text]
+  # Every key start_session/1 accepts; options_schema/0 must describe each.
+  @accepted_keys @config_keys ++ @exec_keys ++ @backend_keys ++ @noop_keys
+  @unsupported_keys [
+    :system_prompt,
+    :system,
+    :instructions,
+    :max_tokens,
+    :max_output_tokens,
+    :verbose
+  ]
+
+  @string_keys [:binary, :working_dir, :cwd, :model, :profile, :output_schema]
+  @boolean_keys [
+    :full_auto,
+    :dangerously_bypass_approvals_and_sandbox,
+    :skip_git_repo_check,
+    :ignore_user_config
+  ]
+  @string_list_keys [:config_overrides, :enabled_features, :disabled_features, :images]
 
   @options_schema [
     binary: {:string, nil, "Path to the Codex CLI."},
     working_dir: {:string, nil, "Directory the CLI runs in."},
     cwd: {:string, nil, "Deprecated alias for working_dir."},
-    env: {:list, nil, "Environment variables as a {name, value} list."},
+    env: {[:string_pairs, :map], nil, "Environment variables by name."},
     timeout: {:integer, nil, "Whole-turn CLI timeout in milliseconds."},
-    idle_timeout_ms: {:integer, nil, "Maximum gap between output frames in milliseconds."},
+    idle_timeout_ms:
+      {[:integer, :atom], [:infinity],
+       "Maximum gap between output frames in milliseconds, or :infinity for no limit."},
     model: {:string, nil, "Model name."},
     sandbox: {:atom, @sandbox_modes, "Sandbox policy for model-run commands."},
     approval_policy: {:atom, @approval_policies, "When the CLI asks for approval."},
@@ -195,6 +226,26 @@ defmodule GenAgent.Backends.Codex do
 
   # Set by the backend or the host, never by users.
   @internal_keys [:exec_fn | @noop_keys]
+
+  # Affect endpoints, credentials, code that runs, files accessed or permissions.
+  @sensitive_keys [
+    :binary,
+    :working_dir,
+    :cwd,
+    :env,
+    :sandbox,
+    :approval_policy,
+    :full_auto,
+    :dangerously_bypass_approvals_and_sandbox,
+    :skip_git_repo_check,
+    :ignore_user_config,
+    :profile,
+    :config_overrides,
+    :enabled_features,
+    :disabled_features,
+    :images,
+    :output_schema
+  ]
 
   defstruct [
     :config,
@@ -220,35 +271,57 @@ defmodule GenAgent.Backends.Codex do
 
   def options_schema do
     Enum.map(@options_schema, fn {name, {type, values, doc}} ->
-      {name, %{type: type, values: values, doc: doc, internal: name in @internal_keys}}
+      {name,
+       %{
+         type: type,
+         values: values,
+         doc: doc,
+         internal: name in @internal_keys,
+         nullable: name != :exec_fn,
+         sensitive: name in @sensitive_keys
+       }}
     end)
   end
 
-  # Every key start_session/1 accepts; options_schema/0 must describe each.
   @doc false
-  def __option_keys__, do: @config_keys ++ @exec_keys ++ @backend_keys ++ @noop_keys
+  def __option_keys__, do: @accepted_keys
 
   @impl GenAgent.Backend
   def start_session(opts) do
-    {exec_fn, opts} = Keyword.pop(opts, :exec_fn, &default_exec/2)
-    {response_text, opts} = Keyword.pop(opts, :response_text)
-    opts = opts |> normalize_cwd() |> drop_disabled_options()
-    {config_opts, exec_opts} = Keyword.split(opts, @config_keys)
+    with :ok <- check_options(opts) do
+      if opts[:cwd], do: Logger.warning(":cwd is deprecated; use :working_dir")
 
-    with :ok <- validate_exec_opts(exec_opts),
-         :ok <- validate_sandbox(exec_opts[:sandbox]),
-         :ok <- validate_working_dir(config_opts[:working_dir]),
-         :ok <- validate_response_text(response_text) do
-      config = Config.new(config_opts)
+      {exec_fn, opts} = Keyword.pop(opts, :exec_fn, &default_exec/2)
+      {response_text, opts} = Keyword.pop(opts, :response_text)
+      opts = opts |> normalize_cwd() |> drop_disabled_options()
+      {config_opts, exec_opts} = Keyword.split(opts, @config_keys)
 
       {:ok,
        %__MODULE__{
-         config: config,
-         exec_opts: exec_opts,
+         config: Config.new(config_opts),
+         exec_opts: Enum.reject(exec_opts, fn {_key, value} -> is_nil(value) end),
          exec_fn: exec_fn,
          usage_total: EventTranslator.zero_usage_total(),
          response_text: response_text || :all_messages
        }}
+    end
+  end
+
+  # Older supported core versions do not declare this optional callback.
+  if {:check_options, 1} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  def check_options(opts) do
+    if Keyword.keyword?(opts) do
+      with :ok <- check_keys(opts),
+           :ok <- validate_approval_policy(opts[:approval_policy]),
+           :ok <- validate_sandbox(opts[:sandbox]),
+           :ok <- validate_working_dir(Keyword.get(opts, :working_dir, opts[:cwd])),
+           :ok <- validate_response_text(opts[:response_text]) do
+        check_types(opts)
+      end
+    else
+      {:error, {:invalid_options, opts}}
     end
   end
 
@@ -471,7 +544,6 @@ defmodule GenAgent.Backends.Codex do
         rest
 
       {cwd, rest} ->
-        Logger.warning(":cwd is deprecated; use :working_dir")
         Keyword.put_new(rest, :working_dir, cwd)
     end
   end
@@ -482,33 +554,76 @@ defmodule GenAgent.Backends.Codex do
     end)
   end
 
-  defp validate_exec_opts(opts) do
-    case Enum.find(opts, fn {key, _value} -> key not in @exec_keys end) do
-      {key, _value} when key in @unsupported_resume_keys ->
-        {:error, {:unsupported_resume_option, key}}
-
-      {key, _value}
-      when key in [
-             :system_prompt,
-             :system,
-             :instructions,
-             :max_tokens,
-             :max_output_tokens,
-             :verbose
-           ] ->
-        {:error, {:unsupported_option, key}}
-
-      {key, _value} ->
-        {:error, {:unknown_option, key}}
-
-      nil ->
-        if opts[:approval_policy] in [nil | @approval_policies] do
-          :ok
-        else
-          {:error, {:invalid_approval_policy, opts[:approval_policy]}}
-        end
-    end
+  defp check_keys(opts) do
+    Enum.find_value(opts, :ok, fn {key, value} -> key_error(key, value) end)
   end
+
+  defp key_error(key, value) when key in @noop_keys and value in [false, nil], do: nil
+  defp key_error(key, _value) when key in @accepted_keys and key not in @noop_keys, do: nil
+
+  defp key_error(key, _value) when key in @unsupported_resume_keys,
+    do: {:error, {:unsupported_resume_option, key}}
+
+  defp key_error(key, _value) when key in @unsupported_keys,
+    do: {:error, {:unsupported_option, key}}
+
+  defp key_error(key, _value), do: {:error, {:unknown_option, key}}
+
+  defp check_types(opts) do
+    Enum.find_value(opts, :ok, fn {key, value} ->
+      if not valid_type?(key, value), do: invalid_type(key, value)
+    end)
+  end
+
+  # Environment values may be credentials, so they are not echoed.
+  defp invalid_type(:env, _value), do: {:error, {:invalid_option, :env, :invalid}}
+  defp invalid_type(key, value), do: {:error, {:invalid_option, key, value}}
+
+  defp valid_type?(:exec_fn, value), do: is_function(value, 2)
+  defp valid_type?(_key, nil), do: true
+  defp valid_type?(key, value) when key in @string_keys, do: is_binary(value)
+  defp valid_type?(key, value) when key in @boolean_keys, do: is_boolean(value)
+
+  defp valid_type?(key, value) when key in @string_list_keys,
+    do: is_list(value) and Enum.all?(value, &is_binary/1)
+
+  defp valid_type?(:idle_timeout_ms, :infinity), do: true
+
+  defp valid_type?(key, value) when key in [:timeout, :idle_timeout_ms],
+    do: is_integer(value) and value > 0
+
+  defp valid_type?(:env, value) when is_list(value),
+    do: not List.improper?(value) and Enum.all?(value, &env_entry?/1)
+
+  defp valid_type?(:env, value) when is_map(value) and not is_struct(value),
+    do: Enum.all?(value, &env_entry?/1)
+
+  defp valid_type?(:env, _value), do: false
+  # Checked by their own validators, or no-op keys that are already false.
+  defp valid_type?(_key, _value), do: true
+
+  # The wrapper's Port runner takes strings or charlists, and false to unset.
+  # Opening the port raises on NUL anywhere and on "=" in a name.
+  defp env_entry?({name, value}),
+    do: env_part?(name, [0, ?=]) and (value == false or env_part?(value, [0]))
+
+  defp env_entry?(_entry), do: false
+
+  defp env_part?(part, forbidden) when is_binary(part),
+    do: String.valid?(part) and env_chars?(String.to_charlist(part), forbidden)
+
+  defp env_part?(part, forbidden), do: env_chars?(part, forbidden)
+
+  defp env_chars?([], _forbidden), do: true
+
+  defp env_chars?([char | rest], forbidden)
+       when is_integer(char) and (char in 0..0xD7FF or char in 0xE000..0x10FFFF),
+       do: char not in forbidden and env_chars?(rest, forbidden)
+
+  defp env_chars?(_part, _forbidden), do: false
+
+  defp validate_approval_policy(value) when value in [nil | @approval_policies], do: :ok
+  defp validate_approval_policy(value), do: {:error, {:invalid_approval_policy, value}}
 
   defp validate_sandbox(value) when value in [nil | @sandbox_modes], do: :ok
 
