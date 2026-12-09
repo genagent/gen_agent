@@ -25,7 +25,7 @@ if [ "$mode" = resume ]; then
       019[aA]0000-0000-7000-8000-000000000000)
       case "$prompt" in
         secret) printf '%s\n' 'secret-stderr-value' >&2 ;;
-        noisy) head -c 16384 /dev/zero | tr '\000' 'x' >&2; printf '\n' >&2 ;;
+        noisy) head -c 262144 /dev/zero | tr '\000' 'x' >&2; printf '\n' >&2 ;;
         started) printf '%s\n' '{"type":"turn.started"}' ;;
       esac
       cat "$fixture_dir/codex/0.174.0/missing-resume.jsonl"

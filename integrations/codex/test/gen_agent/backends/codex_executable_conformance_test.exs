@@ -200,7 +200,9 @@ defmodule GenAgent.Backends.CodexExecutableConformanceTest do
     assert [%StreamError{reason: {:exit_status, 1}}] =
              Enum.to_list(ResumeStream.stream(noisy, config, @missing_id, find_executable))
 
-    assert File.read!(stderr) == String.duplicate("x", 16_384) <> "\n" <> diagnostic
+    # Exceed the pipe buffer so a classifier that stops reading after 8 KiB
+    # cannot silently truncate the forwarded stream.
+    assert File.read!(stderr) == String.duplicate("x", 256 * 1024) <> "\n" <> diagnostic
   end
 
   test "capture removes its own marker and sweeps stale markers", context do
