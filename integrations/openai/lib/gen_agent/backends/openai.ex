@@ -130,6 +130,7 @@ defmodule GenAgent.Backends.OpenAI do
   `options_schema/0` describes every accepted key for hosts, marking the
   host-managed ones `internal: true` and those that affect the endpoint,
   credentials, retention or requests `sensitive: true`.
+  Options that can carry credentials are marked `secret: true`.
 
   `check_options/1` runs the same checks as `start_session/1` without
   looking up credentials or starting a session. Values of the wrong type
@@ -213,6 +214,7 @@ defmodule GenAgent.Backends.OpenAI do
   # Set by the host, never by users.
   @internal_options [:finch, :http_fn]
   # Affect the endpoint, credentials, retention or what is sent with each request.
+  @secret_options [:api_key, :headers, :request_fields]
   @sensitive_options [
     :api_key,
     :base_url,
@@ -296,7 +298,8 @@ defmodule GenAgent.Backends.OpenAI do
          doc: doc,
          internal: name in @internal_options,
          nullable: name in @nullable_options,
-         sensitive: name in @sensitive_options
+         sensitive: name in @sensitive_options,
+         secret: name in @secret_options
        }}
     end)
   end
@@ -354,9 +357,16 @@ defmodule GenAgent.Backends.OpenAI do
     end)
   end
 
-  # The key is a credential, so it is not echoed.
-  defp invalid_type(:api_key, _value), do: {:error, {:invalid_option, :api_key, :invalid}}
+  defp invalid_type(key, _value) when key in @secret_options,
+    do: {:error, {:invalid_option, key, :invalid}}
+
   defp invalid_type(key, value), do: {:error, {:invalid_option, key, value}}
+
+  defp redact_secret_entries([{key, _value} | rest]) when key in @secret_options,
+    do: [{key, :invalid} | redact_secret_entries(rest)]
+
+  defp redact_secret_entries([entry | rest]), do: [entry | redact_secret_entries(rest)]
+  defp redact_secret_entries(tail), do: tail
 
   # false selects the environment key, as nil does.
   defp valid_type?(:api_key, value), do: value in [nil, false] or is_binary(value)
@@ -383,7 +393,7 @@ defmodule GenAgent.Backends.OpenAI do
   defp validate_opts(opts) do
     if Keyword.keyword?(opts),
       do: validate_known_opts(opts),
-      else: {:error, {:invalid_options, opts}}
+      else: {:error, {:invalid_options, redact_secret_entries(opts)}}
   end
 
   defp validate_known_opts(opts) do
