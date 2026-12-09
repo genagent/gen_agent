@@ -13,6 +13,15 @@
 * **core:** add `GenAgent.Client.notify/2` for best-effort notification to a captured local PID, rejecting an already dead PID without Registry lookup or replacement delivery.
 * **core:** add the optional `options_schema/0` callback to `GenAgent.Backend` so backends can describe their options, with `GenAgent.Backend.options_schema/1` and `GenAgent.Backend.validate_options/2` to read the schema and check options without starting a session. The optional `check_options/1` callback lets a backend share its own checks with `start_session/1`, and descriptors can mark options `nullable` or `sensitive`.
 
+## [0.13.0](https://github.com/genagent/gen_agent/compare/v0.12.0...v0.13.0) (2026-12-09)
+
+
+### Features
+
+* **core:** add check_options/1 and explicit option descriptors ([35ede92](https://github.com/genagent/gen_agent/commit/35ede92cafab1e4d912736bd45025d079da1650e)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+* **core:** let backends describe and validate their options ([72fd9fa](https://github.com/genagent/gen_agent/commit/72fd9fa95969e8bcf8f3e080540beb3a93afd4d1)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+* **core:** resume backend sessions at agent startup ([16ff70b](https://github.com/genagent/gen_agent/commit/16ff70bc393315a27d7f8bd4b7d2fcac0f04dbf6)), closes [#581](https://github.com/genagent/gen_agent/issues/581)
+
 ## [0.12.0](https://github.com/genagent/gen_agent/compare/v0.11.0...v0.12.0) (2026-11-01)
 
 
