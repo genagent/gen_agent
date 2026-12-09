@@ -33,6 +33,20 @@ Changes:
 * Fix `nil` list options, map `:env` and atom variable names raising on every turn.
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.7.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.6.0...gen_agent_claude-v0.7.0) (2026-12-09)
+
+
+### Features
+
+* **claude:** mark credential-carrying options as secret ([768c4f7](https://github.com/genagent/gen_agent/commit/768c4f76ed610e210260ac4facc6bd16e77c1de5)), closes [#599](https://github.com/genagent/gen_agent/issues/599)
+* **claude:** report a missing resume session as session_not_found ([5994185](https://github.com/genagent/gen_agent/commit/5994185265606300aec2ad921575611135c49e86)), closes [#601](https://github.com/genagent/gen_agent/issues/601)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.14 ([#610](https://github.com/genagent/gen_agent/issues/610)) ([0eb34c6](https://github.com/genagent/gen_agent/commit/0eb34c6c8fbab30b8bbcb96e6f9d20d662d6fa49))
+* **claude:** keep completed turns flagged is_error and classify API errors ([bd139e0](https://github.com/genagent/gen_agent/commit/bd139e0168bbf80b95c3dde0cf395a1e0377b1bd)), closes [#600](https://github.com/genagent/gen_agent/issues/600)
+
 ## [0.6.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.5.0...gen_agent_claude-v0.6.0) (2026-12-09)
 
 
