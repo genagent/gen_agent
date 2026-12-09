@@ -45,7 +45,7 @@ defmodule GenAgent.Backends.CodexStreamingTest do
       )
 
     {:ok, first, _} = Codex.prompt(session, "fresh")
-    assert Enum.map(Enum.to_list(first), & &1.kind) == [:text, :result]
+    assert Enum.map(Enum.to_list(first), & &1.kind) == [:session, :text, :result]
     assert_receive {:command, "fixture-codex", fresh_args, fresh_opts}
     assert fresh_args |> Enum.take(1) == ["exec"]
     assert {"-c", "approval_policy=\"never\""} in pairs(fresh_args)
@@ -57,7 +57,7 @@ defmodule GenAgent.Backends.CodexStreamingTest do
 
     session = Codex.update_session(session, %{session_id: "fixture-thread"})
     {:ok, second, _} = Codex.prompt(session, "follow-up")
-    assert Enum.map(Enum.to_list(second), & &1.kind) == [:text, :result]
+    assert Enum.map(Enum.to_list(second), & &1.kind) == [:session, :text, :result]
     assert_receive {:command, "fixture-codex", resume_args, resume_opts}
     assert Enum.take(resume_args, 2) == ["exec", "resume"]
     assert {"-c", "approval_policy=\"never\""} in pairs(resume_args)

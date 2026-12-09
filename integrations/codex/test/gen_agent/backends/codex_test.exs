@@ -245,7 +245,7 @@ defmodule GenAgent.Backends.CodexTest do
 
       translated = Enum.to_list(stream)
 
-      assert Enum.map(translated, & &1.kind) == [:text, :usage, :result]
+      assert Enum.map(translated, & &1.kind) == [:session, :text, :usage, :result]
       assert List.last(translated).data.session_id == "thread-xyz"
     end
 
@@ -281,7 +281,7 @@ defmodule GenAgent.Backends.CodexTest do
 
       {:ok, session} = Codex.start_session(exec_fn: fake_exec(events))
       {:ok, stream, _} = Codex.prompt(session, "go")
-      assert [_, _, _, %{kind: :result, data: data}] = Enum.to_list(stream)
+      assert [%{kind: :session}, _, _, _, %{kind: :result, data: data}] = Enum.to_list(stream)
       refute Map.has_key?(data, :text)
 
       {:ok, session} =
@@ -289,7 +289,7 @@ defmodule GenAgent.Backends.CodexTest do
 
       {:ok, stream, _} = Codex.prompt(session, "go")
       translated = Enum.to_list(stream)
-      assert Enum.map(translated, & &1.kind) == [:text, :text, :usage, :result]
+      assert Enum.map(translated, & &1.kind) == [:session, :text, :text, :usage, :result]
 
       assert List.last(translated).data == %{
                session_id: "thread-final",
@@ -377,8 +377,10 @@ defmodule GenAgent.Backends.CodexTest do
 
       {:ok, stream, _} = Codex.prompt(%{session | exec_fn: fake_exec(events)}, "go")
 
-      assert [%{kind: :result, data: %{text: "", usage_total: %{input_tokens: 9}} = data}] =
-               Enum.to_list(stream)
+      assert [
+               %{kind: :session, data: %{session_id: "thread-prior"}},
+               %{kind: :result, data: %{text: "", usage_total: %{input_tokens: 9}} = data}
+             ] = Enum.to_list(stream)
 
       refute Map.has_key?(data, :usage)
     end
