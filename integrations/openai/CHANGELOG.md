@@ -4,6 +4,25 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.7.0](https://github.com/genagent/gen_agent/compare/gen_agent_openai-v0.6.0...gen_agent_openai-v0.7.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **openai:** reasoning_tokens is now reasoning_output_tokens in usage maps.
+
+### Features
+
+* **openai:** describe backend options with options_schema/0 ([5a57926](https://github.com/genagent/gen_agent/commit/5a57926f012b00f7ed94f4619ff783d0d4a7a836)), closes [#582](https://github.com/genagent/gen_agent/issues/582) [#582](https://github.com/genagent/gen_agent/issues/582)
+* **openai:** normalize reasoning output usage ([a3006a7](https://github.com/genagent/gen_agent/commit/a3006a7497b798ca2d49062b4d0c38ff5c5e59b6)), closes [#583](https://github.com/genagent/gen_agent/issues/583) [#583](https://github.com/genagent/gen_agent/issues/583)
+* **openai:** share option checks through check_options/1 ([e5897ad](https://github.com/genagent/gen_agent/commit/e5897ad429298906111e2deb55ae0ecb041fb1fa)), closes [#582](https://github.com/genagent/gen_agent/issues/582) [#582](https://github.com/genagent/gen_agent/issues/582)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.12 ([#570](https://github.com/genagent/gen_agent/issues/570)) ([46845ea](https://github.com/genagent/gen_agent/commit/46845eaee74930d8adcaa284b90d4fe6ae83e5e5))
+* **adapters:** admit core 0.13 ([b8feac1](https://github.com/genagent/gen_agent/commit/b8feac10d9b1d57338047000dbfba1f487c67148))
+
 ## [0.6.0](https://github.com/genagent/gen_agent/compare/gen_agent_openai-v0.5.3...gen_agent_openai-v0.6.0) (2026-10-28)
 
 
