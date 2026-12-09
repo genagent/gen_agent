@@ -23,7 +23,8 @@ defmodule GenAgent.Response do
       retention omitted it from `:events`.
     * `:event_coverage` -- counts and the first omission reason for the
       retained log. `mode: :exact` means no event was omitted.
-    * `:usage` -- token usage if the backend reported any, otherwise `nil`.
+    * `:usage` -- the latest normalized usage map described in
+      `GenAgent.Event`, or `nil` if the backend emitted no usage event.
     * `:duration_ms` -- wall-clock time from prompt dispatch to terminal event.
     * `:metadata` -- additive application or orchestration results, defaulting to `%{}`.
     * `:session_id` -- the backend's session identifier, if any.

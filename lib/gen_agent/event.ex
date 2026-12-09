@@ -14,8 +14,7 @@ defmodule GenAgent.Event do
       separate completed assistant message rather than continuing a delta.
     * `:tool_use` -- the agent invoked a tool. `data` is backend-specific.
     * `:tool_result` -- a tool returned. `data` is backend-specific.
-    * `:usage` -- token usage info. `data` typically carries
-      `%{input_tokens: integer(), output_tokens: integer()}`.
+    * `:usage` -- per-turn usage measurements. See the usage keys below.
     * `:result` -- terminal event for a successful turn. `data` carries at
       minimum `%{text: String.t()}` with the full assembled assistant text.
     * `:error` -- terminal event for a failed turn. `data` carries
@@ -23,6 +22,27 @@ defmodule GenAgent.Event do
 
   Exactly one terminal event (`:result` or `:error`) is emitted per turn.
   Custom atom kinds are also accepted by `new/2` and are nonterminal.
+
+  ## Usage keys
+
+  The `:usage` event's `data` and `GenAgent.Response`'s `usage` use these
+  atom keys when the backend can report the corresponding measurements:
+
+    * `:input_tokens` -- total input tokens for the turn, including cache reads
+      and writes.
+    * `:cached_input_tokens` -- input tokens read from cache, a subset of
+      `:input_tokens`.
+    * `:cache_write_input_tokens` -- input tokens written to cache, a subset of
+      `:input_tokens`.
+    * `:output_tokens` -- total output tokens for the turn.
+    * `:reasoning_output_tokens` -- reasoning tokens, a subset of
+      `:output_tokens`.
+    * `:context_tokens` -- the backend's measurement of the prompt context
+      size, which can differ from the turn's total input.
+    * `:cost_usd` -- the provider-reported turn cost in US dollars.
+
+  Backends omit unavailable measurements and may include additional keys.
+  The keys above have the same meanings across backends.
   """
 
   @type kind ::
