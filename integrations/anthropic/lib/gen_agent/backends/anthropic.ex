@@ -618,11 +618,12 @@ defmodule GenAgent.Backends.Anthropic do
       %{
         input_tokens: usage["input_tokens"],
         output_tokens: usage["output_tokens"],
-        cache_creation_input_tokens: usage["cache_creation_input_tokens"],
-        cache_read_input_tokens: usage["cache_read_input_tokens"]
+        reasoning_output_tokens: get_in(usage, ["output_tokens_details", "thinking_tokens"]),
+        cache_write_input_tokens: usage["cache_creation_input_tokens"],
+        cached_input_tokens: usage["cache_read_input_tokens"]
       }
       |> drop_nil_values()
-      |> put_context_tokens()
+      |> put_input_total()
 
     if map_size(values) == 0, do: nil, else: values
   end
@@ -631,15 +632,17 @@ defmodule GenAgent.Backends.Anthropic do
 
   # One request per turn carries the whole retained conversation, so its
   # prompt tokens (uncached plus cache read and write) are the context size.
-  defp put_context_tokens(%{input_tokens: input} = values) when is_integer(input) do
+  defp put_input_total(%{input_tokens: input} = values) when is_integer(input) do
     cached =
-      Map.get(values, :cache_read_input_tokens, 0) +
-        Map.get(values, :cache_creation_input_tokens, 0)
+      Map.get(values, :cached_input_tokens, 0) +
+        Map.get(values, :cache_write_input_tokens, 0)
 
-    Map.put(values, :context_tokens, input + cached)
+    total = input + cached
+
+    Map.merge(values, %{input_tokens: total, context_tokens: total})
   end
 
-  defp put_context_tokens(values), do: values
+  defp put_input_total(values), do: values
 
   defp maybe_cache(body, true), do: Map.put(body, :cache_control, %{type: "ephemeral"})
   defp maybe_cache(body, false), do: body
