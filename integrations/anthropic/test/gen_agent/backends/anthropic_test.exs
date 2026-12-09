@@ -574,7 +574,7 @@ defmodule GenAgent.Backends.AnthropicTest do
       assert is_binary(data.session_id)
     end
 
-    test "preserves cache creation and read token counts in usage" do
+    test "reports inclusive input and normalized cache subsets" do
       http_fn = fn _request ->
         {:ok, response} = ok_response("ok").(nil)
 
@@ -593,11 +593,37 @@ defmodule GenAgent.Backends.AnthropicTest do
                Anthropic.prompt(session, "hello")
 
       assert usage == %{
-               input_tokens: 10,
+               input_tokens: 20,
                output_tokens: 5,
-               cache_creation_input_tokens: 3,
-               cache_read_input_tokens: 7,
+               cache_write_input_tokens: 3,
+               cached_input_tokens: 7,
                context_tokens: 20
+             }
+    end
+
+    test "reports reasoning output and omits input total when uncached input is missing" do
+      http_fn = fn _request ->
+        {:ok, response} = ok_response("ok").(nil)
+
+        {:ok,
+         put_in(response["usage"], %{
+           "output_tokens" => 50,
+           "output_tokens_details" => %{"thinking_tokens" => 40},
+           "cache_read_input_tokens" => 7,
+           "cache_creation_input_tokens" => 3
+         })}
+      end
+
+      {:ok, session} = Anthropic.start_session(http_fn: http_fn)
+
+      assert {:ok, [%Event{kind: :usage, data: usage}, %Event{kind: :result}], _} =
+               Anthropic.prompt(session, "hello")
+
+      assert usage == %{
+               output_tokens: 50,
+               reasoning_output_tokens: 40,
+               cached_input_tokens: 7,
+               cache_write_input_tokens: 3
              }
     end
 

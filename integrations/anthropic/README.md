@@ -169,10 +169,10 @@ timeouts pass through unchanged.
   each request includes `cache_control: %{type: "ephemeral"}`. Defaults to
   `false` because single turns and idle conversations can incur cache-write
   cost without a later hit. `Response.usage` includes
-  `:cache_creation_input_tokens` and `:cache_read_input_tokens` when the API
-  reports them; total input is their sum plus `:input_tokens`, and
-  `Response.usage.context_tokens` reports that total: the retained
-  conversation size sent with the turn. The API reports no context window;
+  `:cache_write_input_tokens` and `:cached_input_tokens` when the API
+  reports them. Both `Response.usage.input_tokens` and
+  `Response.usage.context_tokens` include these counts and report the size
+  of the retained conversation sent with the turn. The API reports no context window;
   supply it from configuration when deciding to roll a session over with
   `GenAgent.reset_session/2`.
 - `:max_history_turns` -- completed user/assistant pairs retained between
@@ -202,6 +202,11 @@ timeouts pass through unchanged.
 See `GenAgent.Backends.Anthropic` for the full module docs.
 Unknown keys fail session startup with `{:unknown_option, key}`; conflicting
 values supplied through aliases fail with `{:conflicting_options, keys}`.
+
+## Usage
+
+`Response.usage.reasoning_output_tokens` reports the thinking-token subset
+of output when the API includes `usage.output_tokens_details.thinking_tokens`.
 
 ## Why no tool use?
 
