@@ -46,6 +46,14 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
   defp outcome({:ok, _session}), do: :ok
   defp outcome(error), do: error
 
+  test "marks exactly the credential-carrying options as secret and sensitive" do
+    schema = Codex.options_schema()
+    secret_options = for {name, %{secret: true}} <- schema, do: name
+
+    assert Enum.sort(secret_options) == [:config_overrides, :env]
+    assert Enum.all?(secret_options, &schema[&1].sensitive)
+  end
+
   test "describes exactly the keys start_session/1 accepts" do
     keys = Keyword.keys(Codex.options_schema())
 
@@ -169,9 +177,26 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
     refute schema[:model].sensitive
   end
 
+  test "check_options/1 redacts individual secret values and malformed lists" do
+    for key <- [:config_overrides, :env] do
+      value = {:example, "credential"}
+
+      assert Codex.check_options([{key, value}]) ==
+               {:error, {:invalid_option, key, :invalid}}
+
+      assert Codex.check_options([{key, value}, :malformed]) ==
+               {:error, {:invalid_options, [{key, :invalid}, :malformed]}}
+    end
+  end
+
   # The helper is absent from older supported core versions.
   if Code.ensure_loaded?(GenAgent.Backend) and
        function_exported?(GenAgent.Backend, :validate_options, 2) do
+    test "core validate_options/2 redacts secret values" do
+      assert GenAgent.Backend.validate_options(Codex, config_overrides: "x") ==
+               {:error, {:invalid_option, :config_overrides, :invalid}}
+    end
+
     test "core validate_options/2 agrees with start_session/1" do
       for {opts, _accepted?} <- @cases do
         assert GenAgent.Backend.validate_options(Codex, opts) ==
