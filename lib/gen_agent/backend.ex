@@ -226,7 +226,8 @@ defmodule GenAgent.Backend do
   @doc """
   Reset conversation context in place while preserving backend configuration.
 
-  Called only while the agent is idle by `GenAgent.reset_session/2`.
+  Called by `GenAgent.reset_session/2` while idle and after a turn fails
+  with `:session_not_found`.
   The returned session replaces the current one atomically. The callback
   should be quick and manage any backend resources it replaces. On error,
   the existing session remains unchanged. Optional; unsupported backends

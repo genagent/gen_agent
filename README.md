@@ -388,6 +388,16 @@ The four bundled adapters normalize turn failures as
 policies; `:raw` retains the provider's original reason. A retry is always
 the application's decision.
 
+A missing resume target returns `:session_not_found` with the missing ID in
+`raw.session_id`. The prompt did not reach the model. Core resets its backend
+session context when the backend supports reset, so the next turn starts
+fresh, including prompts already queued and any retry requested by
+`handle_error/3`. If reset fails or is unsupported, core logs a warning and
+keeps the backend session context. Hosts should clear their persisted ID and
+decide whether to resubmit the prompt. Older cores without
+`GenAgent.Backend.Error` receive
+`{:session_not_found, session_id}` as the error reason.
+
 See the [Backends guide](guides/backends.md) for backend implementation rules and a capability and option comparison.
 For the tradeoffs between wrappers, GenAgent, and Oban workers, see
 [Choosing a layer](guides/choosing_a_layer.md).
