@@ -10,6 +10,9 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
     {[binary: "codex", timeout: 1, idle_timeout_ms: 1, working_dir: "/tmp"], true},
     {[env: [{"A", "1"}]], true},
     {[env: %{"A" => false}], true},
+    {[runner: CodexWrapper.Runner.Port, release_env: :inherit], true},
+    {[runner: :task], true},
+    {[runner: :forcola], true},
     {[images: ["a.png"], config_overrides: [], full_auto: false], true},
     {[exec_fn: &__MODULE__.exec/2, response_text: :final_message], true},
     {[ephemeral: false, verbose: nil], true},
@@ -21,6 +24,10 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
     {[full_auto: "yes"], false},
     {[images: [:a]], false},
     {[env: [["A", "1"]]], false},
+    {[runner: System], false},
+    {[runner: "port"], false},
+    {[release_env: :unknown], false},
+    {[runner_options: []], false},
     {[cwd: 1], false},
     {[working_dir: "/tmp", cwd: 1], false},
     {[exec_fn: nil], false},
@@ -103,8 +110,10 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
       assert run_with_env(env) == ["ok"]
     end
 
-    test "rejects entries on which the runner raises" do
+    test "rejects invalid entries before constructing a wrapper config" do
       for entry <- [
+            {"", "value"},
+            {[], "value"},
             {"A", [:invalid]},
             {[:invalid], "x"},
             {"A", [0xD800]},
@@ -120,7 +129,7 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
                  {:error, {:invalid_option, :env, :invalid}},
                inspect(entry)
 
-        assert catch_error(run_with_env([entry])), inspect(entry)
+        assert Codex.start_session(env: [entry]) == {:error, {:invalid_option, :env, :invalid}}
       end
     end
   end
@@ -144,7 +153,16 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
   test "marks options affecting code, credentials and permissions sensitive" do
     schema = Codex.options_schema()
 
-    for name <- [:binary, :env, :config_overrides, :sandbox, :approval_policy, :working_dir] do
+    for name <- [
+          :binary,
+          :env,
+          :runner,
+          :release_env,
+          :config_overrides,
+          :sandbox,
+          :approval_policy,
+          :working_dir
+        ] do
       assert schema[name].sensitive, inspect(name)
     end
 

@@ -21,9 +21,10 @@ values the state machine consumes.
 The `codex` CLI must be installed and on your `PATH`. See the
 [Codex docs](https://github.com/openai/codex) for install instructions.
 
-The default CodexWrapper runner starts the CLI through `/bin/sh` and
-redirects stdin from `/dev/null`, so it needs both on the host. The optional
-Forcola runner (see [Cancellation](#cancellation)) is POSIX-only.
+The bundled runners use `/bin/sh` and a private temporary file to deliver
+the prompt. The host needs a writable temporary directory. Set `TMPDIR`
+to a writable directory when configuring a custom temporary location.
+The optional Forcola runner is POSIX-only.
 
 ## Installation
 
@@ -99,9 +100,8 @@ started, for example after `GenAgent.reset_session/2`.
 ## Streaming
 
 The backend uses `CodexWrapper.Exec.stream/2` and
-`CodexWrapper.ExecResume.stream/2`. Both runners close CLI stdin, so the
-CLI does not wait for input. `handle_stream_event/2`
-receives normalized events as they arrive while `ask/3` returns the
+`CodexWrapper.ExecResume.stream/2`. `handle_stream_event/2` receives
+normalized events as they arrive while `ask/3` returns the
 completed turn. `thread.started` supplies the ID used by the next
 turn's `exec resume` command.
 
@@ -111,6 +111,10 @@ turn's `exec resume` command.
 - `:binary`, `:working_dir` (aliased as `:cwd`), `:env`, `:timeout`,
   `:idle_timeout_ms`. `:timeout` bounds the whole turn; `:idle_timeout_ms`
   bounds gaps between output frames (default 300,000 ms).
+- `:runner` selects a streaming runner per agent. `:forcola` requires the
+  optional Forcola dependency.
+- `:release_env` controls release boot environment inheritance. The
+  default is `:scrub`. Select `:inherit` to retain those variables.
 
 **Exec:**
 - `:model`, `:sandbox`, `:approval_policy`, `:full_auto`,
@@ -193,7 +197,7 @@ Exact semantics of `:final_message`:
 - A successful turn with no `agent_message` gives `""`.
 - Text is tracked per turn. A resumed turn never reports a message from an
   earlier turn.
-- Failed turns are unchanged and still return `{:error, reason}`. Usage
+- Failed turns return `{:error, reason}`. Usage
   deltas and thread checkpointing are unaffected.
 - A session resumed with `resume_session/2` keeps the mode it was given.
 - `response_text: nil` means the default. Any value other than `nil`,
@@ -224,10 +228,19 @@ the CLI asks before running something. They are set separately.
 
 ### Environment and working directory
 
-The subprocess inherits the BEAM's full environment and current directory.
-`:env` overrides individual variables on top of the inherited environment;
-it does not replace or sanitize the rest. Set `:cwd` (or `:working_dir`) to
-run the CLI in a specific directory instead of the BEAM's.
+The CLI inherits the BEAM's environment and current directory. When
+`RELEASE_ROOT` is set, the default `release_env: :scrub` removes inherited
+release boot variables and release directories from `PATH`. Use
+`release_env: :inherit` to keep them. The `:env` entries apply after this
+policy and can set individual variables or unset them with `false`. Set
+`:working_dir` (or its deprecated alias `:cwd`) to change the CLI's directory.
+
+### Prompt transport
+
+Both fresh and resumed turns pass `-` as the final CLI argument and send
+the prompt on stdin. CLI shims should read stdin through EOF. A custom
+`:runner` selected for an agent must implement `stream_lines/4` and deliver
+the `:stdin` option to the child process.
 
 ### Stderr
 
@@ -245,30 +258,26 @@ process group, add `forcola` and select its runner:
 
 ```elixir
 # mix.exs
-{:forcola, "~> 0.4.0"}
+{:forcola, "~> 0.12"}
 
 # config/config.exs
 config :codex_wrapper, runner: CodexWrapper.Runner.Forcola
 ```
 
-See `CodexWrapper.Runner` for details.
+Use `runner: CodexWrapper.Runner.Forcola` in the agent's options to select
+Forcola per agent. See `CodexWrapper.Runner` for details.
 
 ### Timeouts
 
-Two timeouts apply to a turn, and they are independent:
+Three independent timeouts can apply to a turn:
 
 - GenAgent's `:watchdog_ms` (default 600,000 ms) is a `:state_timeout` on the
   agent. When it fires, GenAgent cancels the prompt task with `:timeout`, as
   described above.
-- The backend's `:timeout` is passed to the wrapper's runner for the
-  streaming command. Its meaning depends on the runner. The Port runner
-  treats it as an idle bound: the wait for the next output line, not the
-  whole run (default 300,000 ms when unset). The Forcola runner treats it as
-  a bound on the whole run; when unset it uses
-  `config :codex_wrapper, forcola_default_timeout_ms:` (default 300,000 ms).
-
-Because of the Port runner's idle semantics, a long turn that keeps emitting
-events is limited only by `:watchdog_ms`.
+- The backend's `:timeout` bounds the entire CLI turn. With Forcola and
+  no explicit `:timeout`, the runner uses a one-hour whole-turn default.
+- The backend's `:idle_timeout_ms` bounds the gap between output frames
+  (300,000 ms by default). Use `:infinity` to disable that bound.
 
 See `GenAgent.Backends.Codex` for the full module docs.
 
@@ -287,7 +296,8 @@ Codex CLI's NDJSON output is translated into `GenAgent.Event` values by
 | `item.completed` (`mcp_tool_call`, `command_execution`, `file_change`) | `:tool_use` + `:tool_result`, carrying the complete item including ID, status and output |
 | `turn.completed` | `:usage` (increase since the previous completed turn) + terminal `:result` (with captured `thread_id` as `session_id`; with `response_text: :final_message`, the last `agent_message` text as `:text`) |
 | `turn.failed` | terminal `:error`; the reason falls back to the most recent `error` event when the failure carries none |
-| `error` | retained, not emitted; becomes a terminal `:error` only if the stream ends without `turn.completed` or `turn.failed` |
+| `error` | retained for a later failure, signal, nonzero exit, or end of stream |
+| `CodexWrapper.StreamError` | terminal `:error` if the turn is still open |
 | anything else | filtered |
 
 With a core version that provides `GenAgent.Backend.Error`, terminal CLI
@@ -303,9 +313,27 @@ it into the `:result` event emitted at the end. The backend also
 checkpoints this raw ID immediately, so a failed or interrupted turn
 can resume the same thread. `item.started` and
 `item.updated` are ignored; completed items are reported once. Unknown
-item categories are filtered. A stream that ends with no turn outcome
-and no retained `error` event returns `:no_terminal_event`; the wrapper
-stream API does not report the subprocess exit code.
+item categories are filtered. A stream that ends without a protocol
+outcome, error notification, or wrapper failure returns `:no_terminal_event`.
+
+### Streaming failures
+
+A nonzero subprocess exit yields `{:exit_status, n}` on either runner.
+Forcola also reports signal termination as `{:signal, signal}`. The latest
+protocol error reason takes precedence over either of these reasons
+when present. Once a protocol terminal has arrived, it remains the
+turn's outcome.
+
+For a missing executable, Port reports `{:exit_status, 127}` and Forcola
+reports `{:spawn, :executable_not_found}`. For an invalid working
+directory, Port reports `{:exit_status, 2}` and Forcola reports
+`{:spawn, reason}`. Port can also report `{:spawn, reason}` if opening the
+port fails.
+
+Prompt-file preparation can fail with `{:stdin_file, reason}`. The
+temporary directory selected by the runtime must allow file creation.
+Other wrapper failures include whole-turn and idle timeouts, oversized
+output lines, invalid arguments, and argument or environment size limits.
 
 The terminal result carries `:model` and `Response.model` when known. If
 Codex JSONL reports a model on `thread.started`, `turn.started`, or

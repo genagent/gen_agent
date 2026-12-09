@@ -2,9 +2,11 @@ defmodule GenAgent.Backends.Codex do
   @moduledoc """
   `GenAgent.Backend` implementation backed by `CodexWrapper`.
 
-  CodexWrapper 0.5.6 streams NDJSON while closing CLI stdin. This
-  backend forwards translated events as they arrive, so
-  `handle_stream_event/2` can observe progress during a turn.
+  Fresh and resumed commands pass `-` as the final CLI argument and
+  deliver the prompt on stdin. The bundled runners use a temporary
+  prompt file and need a writable temporary directory. This backend
+  translates NDJSON as it arrives so `handle_stream_event/2` can observe
+  progress during a turn.
 
   ## Session continuation
 
@@ -51,6 +53,13 @@ defmodule GenAgent.Backends.Codex do
 
   Config-level (forwarded to `CodexWrapper.Config.new/1`):
 
+    * `:runner` selects a streaming runner for this agent. An explicit
+      runner must implement `stream_lines/4`. The `:forcola` alias requires
+      the optional Forcola runner to be available.
+    * `:release_env` controls inheritance of release boot variables.
+      `:scrub` (the default) removes them and release PATH entries when
+      `RELEASE_ROOT` is set. `:inherit` preserves them. Explicit `:env`
+      entries apply after this policy.
     * `:binary`, `:working_dir` (deprecated alias `:cwd`), `:env`, `:timeout`,
       `:idle_timeout_ms`. `:timeout` bounds the whole CLI turn;
       `:idle_timeout_ms` bounds gaps between output frames and defaults to
@@ -144,12 +153,12 @@ defmodule GenAgent.Backends.Codex do
 
   require Logger
 
-  alias CodexWrapper.{Config, Exec, ExecResume}
+  alias CodexWrapper.{Config, Exec, ExecResume, Runner}
   alias GenAgent.Backend.Error
   alias GenAgent.Backends.Codex.EventTranslator
   @compile {:no_warn_undefined, Error}
 
-  @config_keys [:binary, :working_dir, :env, :timeout, :idle_timeout_ms]
+  @config_keys [:binary, :working_dir, :env, :timeout, :idle_timeout_ms, :runner, :release_env]
   @unsupported_resume_keys [:cd, :add_dirs, :search, :ephemeral]
   @exec_keys [
     :model,
@@ -194,10 +203,15 @@ defmodule GenAgent.Backends.Codex do
   ]
   @string_list_keys [:config_overrides, :enabled_features, :disabled_features, :images]
 
+  @release_env_modes [:scrub, :inherit]
+
   @options_schema [
     binary: {:string, nil, "Path to the Codex CLI."},
     working_dir: {:string, nil, "Directory the CLI runs in."},
     cwd: {:string, nil, "Deprecated alias for working_dir."},
+    runner: {:atom, nil, "Streaming runner module, or a built-in runner alias."},
+    release_env:
+      {:atom, @release_env_modes, "Whether to scrub or inherit release boot variables."},
     env: {[:string_pairs, :map], nil, "Environment variables by name."},
     timeout: {:integer, nil, "Whole-turn CLI timeout in milliseconds."},
     idle_timeout_ms:
@@ -233,6 +247,8 @@ defmodule GenAgent.Backends.Codex do
     :working_dir,
     :cwd,
     :env,
+    :runner,
+    :release_env,
     :sandbox,
     :approval_policy,
     :full_auto,
@@ -295,6 +311,11 @@ defmodule GenAgent.Backends.Codex do
       {response_text, opts} = Keyword.pop(opts, :response_text)
       opts = opts |> normalize_cwd() |> drop_disabled_options()
       {config_opts, exec_opts} = Keyword.split(opts, @config_keys)
+
+      config_opts =
+        Enum.reject(config_opts, fn {key, value} ->
+          key in [:runner, :release_env] and is_nil(value)
+        end)
 
       {:ok,
        %__MODULE__{
@@ -531,12 +552,9 @@ defmodule GenAgent.Backends.Codex do
 
     case exec_opts[:approval_policy] do
       nil -> resume
-      policy -> ExecResume.config(resume, ~s(approval_policy="#{format_approval_policy(policy)}"))
+      policy -> ExecResume.approval_policy(resume, policy)
     end
   end
-
-  defp format_approval_policy(:on_request), do: "on-request"
-  defp format_approval_policy(policy), do: Atom.to_string(policy)
 
   defp normalize_cwd(opts) do
     case Keyword.pop(opts, :cwd) do
@@ -587,6 +605,16 @@ defmodule GenAgent.Backends.Codex do
   defp valid_type?(key, value) when key in @string_list_keys,
     do: is_list(value) and Enum.all?(value, &is_binary/1)
 
+  defp valid_type?(:runner, :forcola), do: valid_type?(:runner, Runner.Forcola)
+
+  defp valid_type?(:runner, runner) when is_atom(runner) do
+    module = Runner.resolve(runner)
+    Code.ensure_loaded?(module) and function_exported?(module, :stream_lines, 4)
+  end
+
+  defp valid_type?(:runner, _value), do: false
+  defp valid_type?(:release_env, mode), do: mode in @release_env_modes
+
   defp valid_type?(:idle_timeout_ms, :infinity), do: true
 
   defp valid_type?(key, value) when key in [:timeout, :idle_timeout_ms],
@@ -602,10 +630,11 @@ defmodule GenAgent.Backends.Codex do
   # Checked by their own validators, or no-op keys that are already false.
   defp valid_type?(_key, _value), do: true
 
-  # The wrapper's Port runner takes strings or charlists, and false to unset.
-  # Opening the port raises on NUL anywhere and on "=" in a name.
+  # Names must be nonempty and cannot contain "=". NUL is invalid in either part.
   defp env_entry?({name, value}),
-    do: env_part?(name, [0, ?=]) and (value == false or env_part?(value, [0]))
+    do:
+      name not in ["", []] and env_part?(name, [0, ?=]) and
+        (value == false or env_part?(value, [0]))
 
   defp env_entry?(_entry), do: false
 

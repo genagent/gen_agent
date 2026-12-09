@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+* Upgrade to `codex_wrapper ~> 0.10.0`. Fresh and resumed turns pass `-`
+  as the final CLI argument and deliver prompts through stdin. Update custom
+  runners and CLI shims that read prompts from argv. The bundled runners
+  need a writable temporary directory (`TMPDIR` when configured).
+* Streaming reports `{:exit_status, n}` for nonzero exits and
+  `{:signal, signal}` for Forcola signal termination. The latest
+  protocol error takes precedence, and a protocol terminal ends the turn.
+  Missing executables yield `{:exit_status, 127}` on Port and
+  `{:spawn, :executable_not_found}` on Forcola. Invalid working
+  directories yield `{:exit_status, 2}` on Port and `{:spawn, reason}` on
+  Forcola. Port-open failures also return `{:spawn, reason}`.
+  Prompt-file preparation failures return `{:stdin_file, reason}`.
+* Release boot variables and release PATH entries are scrubbed by default.
+  Use the per-agent `release_env: :inherit` option to keep them.
+* Use `forcola ~> 0.12` for process-group cancellation. Coordinate this
+  release with the Claude adapter upgrade so applications using both
+  adapters with Forcola can resolve a shared version.
+
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
 ## [0.8.1](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.8.0...gen_agent_codex-v0.8.1) (2026-11-01)
