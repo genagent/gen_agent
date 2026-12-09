@@ -203,14 +203,31 @@ defmodule GenAgent.Backends.CodexExecutableConformanceTest do
     # Exceed the pipe buffer so a classifier that stops reading after 8 KiB
     # cannot silently truncate the forwarded stream.
     noise = String.duplicate("x", 256 * 1024) <> "\n"
-    assert File.read!(stderr) == noise <> diagnostic
+    assert_forwarded(stderr, noise <> diagnostic)
 
     noisy_tail = ExecResume.prompt(resume, "noisy_tail")
 
     assert [%StreamError{reason: {:session_not_found, @missing_id}}] =
              Enum.to_list(ResumeStream.stream(noisy_tail, config, @missing_id, find_executable))
 
-    assert File.read!(stderr) == diagnostic <> noise
+    assert_forwarded(stderr, diagnostic <> noise)
+  end
+
+  test "Forcola recognizes a missing thread while a descendant holds stderr open", context do
+    %{resume: resume, config: config} = resume_command(context)
+    held = ExecResume.prompt(resume, "held_stderr")
+
+    assert [%StreamError{reason: {:session_not_found, @missing_id}}] =
+             Enum.to_list(ResumeStream.stream(held, %{config | runner: Forcola}, @missing_id))
+  end
+
+  # The classifier can report a result before tee finishes forwarding the tail.
+  defp assert_forwarded(path, expected) do
+    GenAgent.TestPollingAssertions.wait_until(fn ->
+      File.stat!(path).size >= byte_size(expected)
+    end)
+
+    assert File.read!(path) == expected
   end
 
   test "capture removes its own marker and sweeps stale markers", context do
