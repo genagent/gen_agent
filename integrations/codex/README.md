@@ -87,6 +87,15 @@ code required.
 # r2.text == "42"
 ```
 
+To continue a thread after an agent restart, save `response.session_id`
+and pass it to `GenAgent.start_agent/2` as `resume: id` alongside the usual
+agent options. This portable option requires the first `gen_agent` core
+release after 0.12.0. The first turn uses `codex exec resume`.
+
+Codex applies `:profile` only when starting a fresh thread. When an agent
+starts with `resume: id`, the profile is unused until a fresh thread is
+started, for example after `GenAgent.reset_session/2`.
+
 ## Streaming
 
 The backend uses `CodexWrapper.Exec.stream/2` and

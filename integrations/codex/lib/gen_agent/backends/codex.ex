@@ -9,8 +9,8 @@ defmodule GenAgent.Backends.Codex do
   ## Session continuation
 
   Pass `resume: id` to `GenAgent.start_agent/2` to continue a stored Codex
-  thread on the first turn. This option is portable across backends that
-  support resuming sessions.
+  thread on the first turn. This portable option requires the first
+  `gen_agent` core release after 0.12.0.
 
   Codex reports its persistent thread identifier as `thread_id` in the
   first `thread.started` event of a turn, not in the terminal
@@ -74,8 +74,10 @@ defmodule GenAgent.Backends.Codex do
   resume arguments; `:sandbox` and `:approval_policy` use config
   overrides because resume does not accept their exec flags.
   `:ignore_user_config` applies to both fresh and resumed turns. The CLI
-  accepts `:profile` only on the initial `exec`, so it applies to the
-  first turn only. Invalid `:sandbox` and `:working_dir` values return
+  applies `:profile` only when starting a fresh thread with `exec`.
+  Sessions started with `resume: id` do not apply the profile until a fresh
+  thread is started, for example after `GenAgent.reset_session/2`.
+  Invalid `:sandbox` and `:working_dir` values return
   `{:error, {:invalid_option, key, value}}` at session startup.
 
   Backend-only (never forwarded to the CLI):
