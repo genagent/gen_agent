@@ -271,6 +271,9 @@ jobs:
           # The earlier path-dependency build and restored cache can leave local
           # sibling sources under deps/ after switching to Hex dependencies.
           mix deps.clean --all
+          # Published adapters can require different wrappers than the local
+          # sources the path-mode lock was resolved against.
+          mix deps.unlock --all
           mix deps.get
           mix hex.build
 
