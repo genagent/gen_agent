@@ -27,6 +27,29 @@ Changes:
 * Fix `nil` list options, map `:env` and atom variable names raising on every turn.
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.6.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.5.0...gen_agent_claude-v0.6.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **claude:** claude_wrapper 0.15.2 through 0.17.x are no longer supported. Forcola users need forcola ~> 0.12, which cannot resolve alongside gen_agent_codex releases that use codex_wrapper 0.8. Executable shims set as :binary must read the prompt on stdin (or set prompt_input: :argv). In a mix release, boot variables are now removed from the CLI environment (release_env: :inherit keeps them). resume with continue_session, session_id with either without fork_session, fork_session without either, and repeated selector keys are now rejected.
+* **claude:** input_tokens includes cache reads and writes, turn totals can include subagent calls, and usage can contain only cost_usd when the result reports cost without token counts.
+
+### Features
+
+* **claude:** describe backend options with options_schema/0 ([e9ccf84](https://github.com/genagent/gen_agent/commit/e9ccf849b48d0b970dd4aadee43001835bb1b1d1)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+* **claude:** report inclusive usage and cost ([665d90c](https://github.com/genagent/gen_agent/commit/665d90c88bc4bf9c050bfc74281087e34340d8f1)), closes [#583](https://github.com/genagent/gen_agent/issues/583)
+* **claude:** report the session id on the :session event ([e2a08aa](https://github.com/genagent/gen_agent/commit/e2a08aaba64e49f3a03d436c06ec7546498406c1)), closes [#589](https://github.com/genagent/gen_agent/issues/589)
+* **claude:** share option checks through check_options/1 ([35add25](https://github.com/genagent/gen_agent/commit/35add25288943e6b736811e70d28e808a4befde3)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+* **claude:** upgrade to claude_wrapper 0.20 ([ffbd888](https://github.com/genagent/gen_agent/commit/ffbd8885b6090370ae8777f5aa9be6832d96ab43))
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.12 ([#570](https://github.com/genagent/gen_agent/issues/570)) ([46845ea](https://github.com/genagent/gen_agent/commit/46845eaee74930d8adcaa284b90d4fe6ae83e5e5))
+* **adapters:** admit core 0.13 ([b8feac1](https://github.com/genagent/gen_agent/commit/b8feac10d9b1d57338047000dbfba1f487c67148))
+* **claude:** report per-turn usage and cost on resumed sessions ([a1d5c16](https://github.com/genagent/gen_agent/commit/a1d5c16b31f0bbcd158c48cce55ddabe13bf8156)), closes [#588](https://github.com/genagent/gen_agent/issues/588)
+
 ## [0.5.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.4.0...gen_agent_claude-v0.5.0) (2026-10-28)
 
 
