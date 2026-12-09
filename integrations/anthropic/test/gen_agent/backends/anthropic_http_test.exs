@@ -230,6 +230,62 @@ defmodule GenAgent.Backends.AnthropicHTTPTest do
     Errors.assert_invalid_response(reason, :anthropic, "oops")
   end
 
+  test "sends text-block system prompts unchanged, from the canonical key and aliases" do
+    reply_json(200, %{stop_reason: "end_turn", content: [%{type: "text", text: "hello"}]})
+    blocks = [%{type: "text", text: "be brief", cache_control: %{type: "ephemeral"}}]
+
+    for key <- [:system_prompt, :system, :instructions] do
+      {:ok, session} = Anthropic.start_session([{key, blocks}, api_key: "test-key"])
+      assert {:ok, _, _} = Anthropic.prompt(session, "ping")
+      assert_receive {:req_request, request}
+
+      assert Jason.decode!(request.body)["system"] == [
+               %{
+                 "type" => "text",
+                 "text" => "be brief",
+                 "cache_control" => %{"type" => "ephemeral"}
+               }
+             ]
+    end
+  end
+
+  test "a nil receive timeout is left to Req" do
+    reply_json(200, %{stop_reason: "end_turn", content: [%{type: "text", text: "hello"}]})
+
+    {:ok, session} = Anthropic.start_session(api_key: "test-key", receive_timeout: nil)
+    assert {:ok, _, _} = Anthropic.prompt(session, "ping")
+    assert_receive {:req_request, request}
+    refute Map.has_key?(request.options, :receive_timeout)
+  end
+
+  test "api_key: false sends the environment key" do
+    reply_json(200, %{stop_reason: "end_turn", content: [%{type: "text", text: "hello"}]})
+    previous = System.get_env("ANTHROPIC_API_KEY")
+    System.put_env("ANTHROPIC_API_KEY", "env-key")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("ANTHROPIC_API_KEY", previous),
+        else: System.delete_env("ANTHROPIC_API_KEY")
+    end)
+
+    {:ok, session} = Anthropic.start_session(api_key: false)
+    assert {:ok, _, _} = Anthropic.prompt(session, "ping")
+    assert_receive {:req_request, request}
+    assert Req.Request.get_header(request, "x-api-key") == ["env-key"]
+  end
+
+  test "only an omitted http_fn selects the default transport" do
+    reply_json(200, %{stop_reason: "end_turn", content: [%{type: "text", text: "hello"}]})
+
+    assert Anthropic.start_session(api_key: "test-key", http_fn: nil) ==
+             {:error, {:invalid_option, :http_fn, nil}}
+
+    {:ok, session} = Anthropic.start_session(api_key: "test-key")
+    assert {:ok, _, _} = Anthropic.prompt(session, "ping")
+    assert_receive {:req_request, _request}
+  end
+
   defp reply_json(status, body) do
     Process.put(
       {Adapter, :reply},

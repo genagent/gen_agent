@@ -67,7 +67,8 @@ defmodule GenAgent.Backends.Anthropic do
     * `:model` -- model name. Defaults to `"claude-sonnet-5-5"`.
     * `:max_output_tokens` -- max tokens per turn. Defaults to `8192` (thinking plus answer tokens).
       `:max_tokens` remains a deprecated alias.
-    * `:system_prompt` -- system prompt (string). `:system` and
+    * `:system_prompt` -- system prompt: a string, or a list of text blocks such
+      as `%{type: "text", text: "..."}`, which may carry `cache_control`. `:system` and
       `:instructions` remain deprecated aliases.
     * `:cache` -- opt in to automatic 5-minute prompt caching with
       top-level `cache_control: %{type: "ephemeral"}`. Defaults to `false`.
@@ -105,7 +106,13 @@ defmodule GenAgent.Backends.Anthropic do
   keys}}`.
 
   `options_schema/0` describes every accepted key for hosts, marking the
-  host-managed ones `internal: true`.
+  host-managed ones `internal: true` and those that affect the endpoint,
+  credentials or requests `sensitive: true`.
+
+  `check_options/1` runs the same checks as `start_session/1` without
+  looking up credentials or starting a session. Values of the wrong type
+  return `{:error, {:invalid_option, key, value}}` (`:invalid` in place of
+  an `:api_key` value).
   """
 
   @behaviour GenAgent.Backend
@@ -143,7 +150,7 @@ defmodule GenAgent.Backends.Anthropic do
 
   @timeout_type {[:integer, :atom], [:infinity]}
   @option_types %{
-    headers: {[:map, :list], nil},
+    headers: {[:string_pairs, :map], nil},
     request_fields: {:map, nil},
     finch: {:list, nil},
     max_tokens: {:integer, nil},
@@ -152,12 +159,19 @@ defmodule GenAgent.Backends.Anthropic do
     max_history_turns: {[:integer, :atom], [:infinity]},
     receive_timeout: @timeout_type,
     connect_timeout: @timeout_type,
-    http_fn: {:any, nil}
+    http_fn: {:any, nil},
+    api_key: {[:string, :atom], [false]},
+    system_prompt: {[:string, :list], nil},
+    system: {[:string, :list], nil},
+    instructions: {[:string, :list], nil}
   }
   # Options not listed in @option_types are strings.
   @option_docs [
-    api_key: "API key. Defaults to the ANTHROPIC_API_KEY environment variable.",
-    base_url: "API prefix. HTTPS is required except for loopback HTTP.",
+    api_key:
+      "API key. nil or false uses the ANTHROPIC_API_KEY environment variable, as omitting it does.",
+    base_url:
+      "API prefix. HTTPS is required except for loopback HTTP. An override receives the " <>
+        "resolved API key and the conversation, including a key taken from the host environment.",
     api_version: "anthropic-version header, as an ISO date.",
     headers: "Additional request headers.",
     request_fields: "Additional JSON request fields.",
@@ -165,7 +179,8 @@ defmodule GenAgent.Backends.Anthropic do
     model: "Model name.",
     max_tokens: "Deprecated alias for max_output_tokens.",
     max_output_tokens: "Maximum output tokens per turn (positive).",
-    system_prompt: "System prompt.",
+    system_prompt:
+      ~s(System prompt: a string, or a list of text blocks such as {"type": "text", "text": "..."}.),
     system: "Deprecated alias for system_prompt.",
     instructions: "Deprecated alias for system_prompt.",
     cache: "Enable automatic prompt caching.",
@@ -176,6 +191,17 @@ defmodule GenAgent.Backends.Anthropic do
   ]
   # Set by the host, never by users.
   @internal_options [:finch, :http_fn]
+  # Affect the endpoint, credentials or what is sent with each request.
+  @sensitive_options [:api_key, :base_url, :headers, :request_fields, :finch, :http_fn]
+  @nullable_options [
+    :api_key,
+    :finch,
+    :system_prompt,
+    :system,
+    :instructions,
+    :receive_timeout,
+    :connect_timeout
+  ]
 
   defstruct [
     :api_key,
@@ -209,7 +235,7 @@ defmodule GenAgent.Backends.Anthropic do
           pending_content: [map()] | nil,
           model: String.t(),
           max_tokens: pos_integer(),
-          system: String.t() | nil,
+          system: String.t() | [map()] | nil,
           cache: boolean(),
           max_history_turns: non_neg_integer() | :infinity,
           receive_timeout: timeout(),
@@ -226,7 +252,16 @@ defmodule GenAgent.Backends.Anthropic do
   def options_schema do
     Enum.map(@option_docs, fn {name, doc} ->
       {type, values} = Map.get(@option_types, name, {:string, nil})
-      {name, %{type: type, values: values, doc: doc, internal: name in @internal_options}}
+
+      {name,
+       %{
+         type: type,
+         values: values,
+         doc: doc,
+         internal: name in @internal_options,
+         nullable: name in @nullable_options,
+         sensitive: name in @sensitive_options
+       }}
     end)
   end
 
@@ -236,18 +271,15 @@ defmodule GenAgent.Backends.Anthropic do
 
   @impl GenAgent.Backend
   def start_session(opts) do
-    with :ok <- validate_opts(opts),
-         :ok <- validate_cache(Keyword.get(opts, :cache, false)),
-         :ok <- validate_max_history_turns(Keyword.get(opts, :max_history_turns, :infinity)),
-         {:ok, base_url} <- normalize_base_url(Keyword.get(opts, :base_url, @default_base_url)),
-         :ok <- validate_api_version(Keyword.get(opts, :api_version, @default_api_version)),
-         {:ok, headers} <- normalize_headers(Keyword.get(opts, :headers, [])),
-         {:ok, request_fields} <-
-           normalize_request_fields(Keyword.get(opts, :request_fields, %{})),
-         {:ok, finch} <- normalize_finch(Keyword.get(opts, :finch)),
-         :ok <- validate_connect_timeout(Keyword.get(opts, :connect_timeout)),
-         {:ok, finch} <- resolve_finch(finch, Keyword.get(opts, :connect_timeout)),
-         {:ok, opts} <- normalize_opts(opts) do
+    with :ok <- check_options(opts) do
+      # check_options/1 passed, so none of these can fail.
+      {:ok, base_url} = normalize_base_url(Keyword.get(opts, :base_url, @default_base_url))
+      {:ok, headers} = normalize_headers(Keyword.get(opts, :headers, []))
+      {:ok, request_fields} = normalize_request_fields(Keyword.get(opts, :request_fields, %{}))
+      {:ok, finch} = normalize_finch(Keyword.get(opts, :finch))
+      {:ok, finch} = resolve_finch(finch, Keyword.get(opts, :connect_timeout))
+      opts = normalize_opts(opts)
+
       api_key =
         present(Keyword.get(opts, :api_key)) || present(System.get_env("ANTHROPIC_API_KEY"))
 
@@ -260,6 +292,70 @@ defmodule GenAgent.Backends.Anthropic do
       end
     end
   end
+
+  # Older supported core versions do not declare this optional callback.
+  if {:check_options, 1} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  def check_options(opts) do
+    with :ok <- validate_opts(opts),
+         :ok <- validate_cache(Keyword.get(opts, :cache, false)),
+         :ok <- validate_max_history_turns(Keyword.get(opts, :max_history_turns, :infinity)),
+         {:ok, _} <- normalize_base_url(Keyword.get(opts, :base_url, @default_base_url)),
+         :ok <- validate_api_version(Keyword.get(opts, :api_version, @default_api_version)),
+         {:ok, _} <- normalize_headers(Keyword.get(opts, :headers, [])),
+         {:ok, _} <- normalize_request_fields(Keyword.get(opts, :request_fields, %{})),
+         {:ok, finch} <- normalize_finch(Keyword.get(opts, :finch)),
+         :ok <- validate_connect_timeout(Keyword.get(opts, :connect_timeout)),
+         {:ok, _} <- resolve_finch(finch, Keyword.get(opts, :connect_timeout)),
+         :ok <- check_aliases(opts, :system_prompt, [:system, :instructions]),
+         :ok <- check_aliases(opts, :max_output_tokens, [:max_tokens]) do
+      check_types(opts)
+    end
+  end
+
+  defp check_types(opts) do
+    Enum.find_value(opts, :ok, fn {key, value} ->
+      if not valid_type?(key, value), do: invalid_type(key, value)
+    end)
+  end
+
+  # The key is a credential, so it is not echoed.
+  defp invalid_type(:api_key, _value), do: {:error, {:invalid_option, :api_key, :invalid}}
+  defp invalid_type(key, value), do: {:error, {:invalid_option, key, value}}
+
+  # false selects the environment key, as nil does.
+  defp valid_type?(:api_key, value), do: value in [nil, false] or is_binary(value)
+
+  defp valid_type?(key, value) when key in [:system_prompt, :system, :instructions],
+    do: is_nil(value) or is_binary(value) or text_blocks?(value)
+
+  # An atom model name is encoded into the request as a string.
+  defp valid_type?(:model, value),
+    do: is_binary(value) or (is_atom(value) and value not in [nil, true, false])
+
+  defp valid_type?(key, value) when key in [:max_output_tokens, :max_tokens],
+    do: is_integer(value) and value > 0
+
+  # nil leaves the timeout to Req's default.
+  defp valid_type?(:receive_timeout, value), do: is_nil(value) or valid_timeout?(value)
+  # An explicit nil is rejected so that it never selects the live transport.
+  defp valid_type?(:http_fn, value), do: is_function(value, 1)
+  # The other options have their own validators.
+  defp valid_type?(_key, _value), do: true
+
+  defp text_blocks?(blocks) when is_list(blocks),
+    do: not List.improper?(blocks) and Enum.all?(blocks, &text_block?/1)
+
+  defp text_blocks?(_value), do: false
+
+  defp text_block?(block) when is_map(block) do
+    valid_json_map?(block) and
+      Map.get(block, :type, block["type"]) in ["text", :text] and
+      is_binary(Map.get(block, :text, block["text"]))
+  end
+
+  defp text_block?(_block), do: false
 
   defp validate_opts(opts) do
     if Keyword.keyword?(opts),
@@ -428,28 +524,34 @@ defmodule GenAgent.Backends.Anthropic do
     end
   end
 
-  defp normalize_opts(opts) do
-    case normalize_aliases(opts, :system_prompt, [:system, :instructions]) do
-      {:ok, opts} -> normalize_aliases(opts, :max_output_tokens, [:max_tokens])
-      error -> error
-    end
-  end
-
-  defp normalize_aliases(opts, canonical, aliases) do
+  defp check_aliases(opts, canonical, aliases) do
     present = Enum.filter([canonical | aliases], &Keyword.has_key?(opts, &1))
 
     case Enum.uniq(Enum.map(present, &Keyword.fetch!(opts, &1))) do
-      [_first, _second | _] ->
-        {:error, {:conflicting_options, present}}
+      [_first, _second | _] -> {:error, {:conflicting_options, present}}
+      _ -> :ok
+    end
+  end
 
-      _ ->
+  defp normalize_opts(opts) do
+    opts
+    |> normalize_aliases(:system_prompt, [:system, :instructions])
+    |> normalize_aliases(:max_output_tokens, [:max_tokens])
+  end
+
+  # Assumes check_aliases/3 passed, so every present value is the same.
+  defp normalize_aliases(opts, canonical, aliases) do
+    case Enum.filter([canonical | aliases], &Keyword.has_key?(opts, &1)) do
+      [] ->
+        opts
+
+      [first | _] = present ->
         Enum.each(present -- [canonical], fn alias_key ->
           Logger.warning("#{inspect(alias_key)} is deprecated; use #{inspect(canonical)}")
         end)
 
-        value = if present == [], do: nil, else: Keyword.fetch!(opts, hd(present))
-        opts = Keyword.drop(opts, aliases)
-        {:ok, if(present == [], do: opts, else: Keyword.put(opts, canonical, value))}
+        value = Keyword.fetch!(opts, first)
+        opts |> Keyword.drop(aliases) |> Keyword.put(canonical, value)
     end
   end
 
