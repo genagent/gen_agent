@@ -31,6 +31,9 @@ defmodule GenAgent.Backends.Claude do
       that replaces the default `&ClaudeWrapper.stream/2`. Intended for
       tests; production code should leave this alone.
 
+  `options_schema/0` describes every accepted key for hosts, marking the
+  session-managed ones `internal: true`.
+
   ## Session continuation
 
   Pass `resume: id` to `GenAgent.start_agent/2` to continue a stored Claude
@@ -161,11 +164,96 @@ defmodule GenAgent.Backends.Claude do
   def terminate_session(%__MODULE__{}), do: :ok
 
   # ---------------------------------------------------------------------------
-  # Helpers
+  # Options schema
   # ---------------------------------------------------------------------------
 
   @permission_modes [:default, :accept_edits, :bypass_permissions, :plan, :dont_ask, :auto]
   @efforts [:low, :medium, :high, :xhigh, :max]
+  @input_formats [:text, :stream_json]
+  @output_formats [:text, :json, :stream_json]
+  @hermetic_modes [:full, :project]
+
+  # Set by the backend or the host, never by users.
+  @internal_opts [:stream_fn, :resume, :session_id, :continue_session, :no_session_persistence]
+
+  @option_docs [
+    binary: "Path to the Claude CLI, or :bundled.",
+    working_dir: "Directory the CLI runs in.",
+    cwd: "Deprecated alias for working_dir.",
+    env: "Environment variables as a map or {name, value} list; false unsets one.",
+    timeout: "CLI timeout in milliseconds (positive).",
+    verbose: "Enable verbose CLI output.",
+    debug: "Enable CLI debug output.",
+    debug_filter: "Categories to include in debug output.",
+    debug_file: "File that receives debug output.",
+    model: "Model name or alias.",
+    fallback_model: "Model to use when the primary model is unavailable.",
+    system_prompt: "System prompt that replaces the default.",
+    system: "Deprecated alias for system_prompt.",
+    instructions: "Deprecated alias for system_prompt.",
+    system_prompt_file: "File containing the system prompt.",
+    append_system_prompt: "Text appended to the system prompt.",
+    append_system_prompt_file: "File whose contents are appended to the system prompt.",
+    exclude_dynamic_system_prompt_sections: "Move per-machine sections out of the system prompt.",
+    permission_mode: "How tool permissions are handled.",
+    permission_prompt_tool: "MCP tool that answers permission prompts.",
+    dangerously_skip_permissions: "Skip all permission checks.",
+    effort: "Reasoning effort.",
+    max_thinking_tokens: "Thinking token budget (positive).",
+    max_turns: "Maximum agentic turns per prompt (positive).",
+    max_budget_usd: "Maximum spend in US dollars (positive).",
+    json_schema: "JSON Schema text that constrains the output.",
+    tools: "Built-in tools to make available.",
+    allowed_tools: "Tool patterns allowed without prompting.",
+    disallowed_tools: "Tool patterns that are denied.",
+    add_dir: "Additional directories tools may access.",
+    mcp_config: "MCP server configuration files or JSON.",
+    strict_mcp_config: "Use only the MCP servers from mcp_config.",
+    betas: "Beta headers to send.",
+    files: "File resources to download at startup.",
+    plugin_dirs: "Directories to load plugins from.",
+    plugin_urls: "URLs to load plugins from.",
+    agent: "Agent to use for the session.",
+    agents_json: "JSON definitions of custom agents.",
+    setting_sources: "Comma-separated setting sources to load.",
+    settings: "Settings file path or JSON.",
+    output_format: "CLI output format.",
+    input_format: "CLI input format.",
+    include_partial_messages: "Stream partial messages. On by default.",
+    include_hook_events: "Include hook events in the output.",
+    replay_user_messages: "Echo user messages back on the output stream.",
+    prompt_suggestions: "Emit prompt suggestions.",
+    brief: "Enable the CLI's brief mode.",
+    bare: "Run in minimal mode without automatic discovery.",
+    safe_mode: "Run with customizations disabled.",
+    hermetic: "Isolate the run from user configuration (true, :full or :project).",
+    disable_slash_commands: "Disable slash commands.",
+    name: "Display name for the session.",
+    from_pr: "Resume the session linked to a pull request.",
+    fork_session: "Create a new session id when resuming.",
+    worktree: "Run in a new git worktree (true or a worktree name).",
+    tmux: "Create a tmux session for the worktree.",
+    resume: "Session id to resume; managed by the backend after the first turn.",
+    session_id: "Session id for a new conversation.",
+    continue_session: "Continue the most recent conversation in the directory.",
+    no_session_persistence: "Cannot be enabled: the backend resumes sessions.",
+    stream_fn: "2-arity function replacing ClaudeWrapper.stream/2, for tests."
+  ]
+
+  # Older supported core versions do not declare this optional callback.
+  if {:options_schema, 0} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  def options_schema do
+    Enum.map(@option_docs, fn {name, doc} ->
+      {type, values} = option_type(name)
+      {name, %{type: type, values: values, doc: doc, internal: name in @internal_opts}}
+    end)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
 
   @binary_opts [
     :working_dir,
@@ -231,6 +319,29 @@ defmodule GenAgent.Backends.Claude do
                   :worktree
                 ]
 
+  # Every key start_session/1 accepts; options_schema/0 must describe each.
+  @doc false
+  def __option_keys__, do: [:stream_fn | @known_opts]
+
+  defp option_type(:binary), do: {[:string, :atom], [:bundled]}
+  defp option_type(:worktree), do: {[:boolean, :string], nil}
+  defp option_type(:hermetic), do: {[:boolean, :atom], @hermetic_modes}
+  defp option_type(:permission_mode), do: {:atom, @permission_modes}
+  defp option_type(:effort), do: {:atom, @efforts}
+  defp option_type(:input_format), do: {:atom, @input_formats}
+  defp option_type(:output_format), do: {:atom, @output_formats}
+  defp option_type(:env), do: {[:map, :list], nil}
+  defp option_type(:max_budget_usd), do: {:number, nil}
+  defp option_type(:stream_fn), do: {:any, nil}
+
+  defp option_type(key) when key in [:timeout, :max_turns, :max_thinking_tokens],
+    do: {:integer, nil}
+
+  defp option_type(key) when key in @binary_opts, do: {:string, nil}
+  defp option_type(key) when key in @boolean_opts, do: {:boolean, nil}
+  defp option_type(key) when key in @list_opts, do: {:list, nil}
+  defp option_type(key) when key in @binary_or_list_opts, do: {[:string, :list], nil}
+
   defp validate_opts(opts) do
     Enum.find_value(opts, :ok, fn {key, value} ->
       case validate_opt(key, value) do
@@ -251,17 +362,20 @@ defmodule GenAgent.Backends.Claude do
   defp validate_opt(:max_thinking_tokens, v),
     do: check(:max_thinking_tokens, v, is_integer(v) and v > 0)
 
-  defp validate_opt(:input_format, v), do: check(:input_format, v, v in [:text, :stream_json])
+  defp validate_opt(:input_format, v), do: check(:input_format, v, v in @input_formats)
   defp validate_opt(:permission_mode, v), do: check(:permission_mode, v, v in @permission_modes)
   defp validate_opt(:effort, v), do: check(:effort, v, v in @efforts)
-  defp validate_opt(:hermetic, v), do: check(:hermetic, v, v in [true, false, :full, :project])
+
+  defp validate_opt(:hermetic, v),
+    do: check(:hermetic, v, is_boolean(v) or v in @hermetic_modes)
+
   defp validate_opt(:max_turns, v), do: check(:max_turns, v, is_integer(v) and v > 0)
   defp validate_opt(:max_budget_usd, v), do: check(:max_budget_usd, v, is_number(v) and v > 0)
   defp validate_opt(:timeout, v), do: check(:timeout, v, is_integer(v) and v > 0)
   defp validate_opt(:env, v), do: check(:env, v, valid_env?(v))
 
   defp validate_opt(:output_format, v),
-    do: check(:output_format, v, v in [:text, :json, :stream_json])
+    do: check(:output_format, v, v in @output_formats)
 
   defp validate_opt(key, v) when key in @binary_opts, do: check(key, v, is_binary(v))
   defp validate_opt(key, v) when key in @boolean_opts, do: check(key, v, is_boolean(v))
