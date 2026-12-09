@@ -125,6 +125,9 @@ defmodule GenAgent.Backends.Codex do
   directory or through Codex's configuration layer.
   Unknown keys return `{:error, {:unknown_option, key}}`; known unsupported
   system prompt and output cap options return `{:error, {:unsupported_option, key}}`.
+
+  `options_schema/0` describes every accepted key for hosts, marking the
+  host- and backend-managed ones `internal: true`.
   """
 
   @behaviour GenAgent.Backend
@@ -155,6 +158,43 @@ defmodule GenAgent.Backends.Codex do
   ]
 
   @response_text_modes [:all_messages, :final_message]
+  @sandbox_modes [:read_only, :workspace_write, :danger_full_access]
+  @approval_policies [:untrusted, :on_request, :never]
+  # Accepted only as no-ops when false or nil.
+  @noop_keys [:ephemeral, :verbose]
+  # Accepted by start_session/1 but handled before the config/exec split.
+  @backend_keys [:cwd, :exec_fn, :response_text]
+
+  @options_schema [
+    binary: {:string, nil, "Path to the Codex CLI."},
+    working_dir: {:string, nil, "Directory the CLI runs in."},
+    cwd: {:string, nil, "Deprecated alias for working_dir."},
+    env: {:list, nil, "Environment variables as a {name, value} list."},
+    timeout: {:integer, nil, "Whole-turn CLI timeout in milliseconds."},
+    idle_timeout_ms: {:integer, nil, "Maximum gap between output frames in milliseconds."},
+    model: {:string, nil, "Model name."},
+    sandbox: {:atom, @sandbox_modes, "Sandbox policy for model-run commands."},
+    approval_policy: {:atom, @approval_policies, "When the CLI asks for approval."},
+    full_auto: {:boolean, nil, "Run with the CLI's full-auto preset."},
+    dangerously_bypass_approvals_and_sandbox:
+      {:boolean, nil, "Skip all approvals and sandboxing."},
+    skip_git_repo_check: {:boolean, nil, "Allow running outside a git repository."},
+    ignore_user_config: {:boolean, nil, "Do not load the user's Codex configuration."},
+    profile: {:string, nil, "Configuration profile, applied to the first turn only."},
+    config_overrides: {:list, nil, "key=value configuration overrides."},
+    enabled_features: {:list, nil, "Feature flags to enable."},
+    disabled_features: {:list, nil, "Feature flags to disable."},
+    images: {:list, nil, "Image paths sent with every turn."},
+    output_schema: {:string, nil, "Path to a JSON Schema file for the final answer."},
+    response_text:
+      {:atom, @response_text_modes, "Which agent messages make up the response text."},
+    ephemeral: {:boolean, nil, "Cannot be enabled: the backend resumes threads."},
+    verbose: {:boolean, nil, "Cannot be enabled: the CLI has no verbose flag."},
+    exec_fn: {:any, nil, "2-arity function replacing the CLI dispatch, for tests."}
+  ]
+
+  # Set by the backend or the host, never by users.
+  @internal_keys [:exec_fn | @noop_keys]
 
   defstruct [
     :config,
@@ -173,6 +213,20 @@ defmodule GenAgent.Backends.Codex do
           usage_total: EventTranslator.usage_total(),
           response_text: EventTranslator.response_text()
         }
+
+  # Older supported core versions do not declare this optional callback.
+  if {:options_schema, 0} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  def options_schema do
+    Enum.map(@options_schema, fn {name, {type, values, doc}} ->
+      {name, %{type: type, values: values, doc: doc, internal: name in @internal_keys}}
+    end)
+  end
+
+  # Every key start_session/1 accepts; options_schema/0 must describe each.
+  @doc false
+  def __option_keys__, do: @config_keys ++ @exec_keys ++ @backend_keys ++ @noop_keys
 
   @impl GenAgent.Backend
   def start_session(opts) do
@@ -424,7 +478,7 @@ defmodule GenAgent.Backends.Codex do
 
   defp drop_disabled_options(opts) do
     Enum.reject(opts, fn {key, value} ->
-      key in [:ephemeral, :verbose] and value in [false, nil]
+      key in @noop_keys and value in [false, nil]
     end)
   end
 
@@ -448,7 +502,7 @@ defmodule GenAgent.Backends.Codex do
         {:error, {:unknown_option, key}}
 
       nil ->
-        if opts[:approval_policy] in [nil, :untrusted, :on_request, :never] do
+        if opts[:approval_policy] in [nil | @approval_policies] do
           :ok
         else
           {:error, {:invalid_approval_policy, opts[:approval_policy]}}
@@ -456,9 +510,7 @@ defmodule GenAgent.Backends.Codex do
     end
   end
 
-  defp validate_sandbox(value)
-       when value in [nil, :read_only, :workspace_write, :danger_full_access],
-       do: :ok
+  defp validate_sandbox(value) when value in [nil | @sandbox_modes], do: :ok
 
   defp validate_sandbox(value), do: {:error, {:invalid_option, :sandbox, value}}
 
