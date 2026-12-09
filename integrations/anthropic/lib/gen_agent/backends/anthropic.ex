@@ -103,6 +103,9 @@ defmodule GenAgent.Backends.Anthropic do
   Unknown option keys return `{:error, {:unknown_option, key}}`. Conflicting
   values for the shared name and an alias return `{:error, {:conflicting_options,
   keys}}`.
+
+  `options_schema/0` describes every accepted key for hosts, marking the
+  host-managed ones `internal: true`.
   """
 
   @behaviour GenAgent.Backend
@@ -137,6 +140,42 @@ defmodule GenAgent.Backends.Anthropic do
     :connect_timeout,
     :http_fn
   ]
+
+  @timeout_type {[:integer, :atom], [:infinity]}
+  @option_types %{
+    headers: {[:map, :list], nil},
+    request_fields: {:map, nil},
+    finch: {:list, nil},
+    max_tokens: {:integer, nil},
+    max_output_tokens: {:integer, nil},
+    cache: {:boolean, nil},
+    max_history_turns: {[:integer, :atom], [:infinity]},
+    receive_timeout: @timeout_type,
+    connect_timeout: @timeout_type,
+    http_fn: {:any, nil}
+  }
+  # Options not listed in @option_types are strings.
+  @option_docs [
+    api_key: "API key. Defaults to the ANTHROPIC_API_KEY environment variable.",
+    base_url: "API prefix. HTTPS is required except for loopback HTTP.",
+    api_version: "anthropic-version header, as an ISO date.",
+    headers: "Additional request headers.",
+    request_fields: "Additional JSON request fields.",
+    finch: "Finch pool options.",
+    model: "Model name.",
+    max_tokens: "Deprecated alias for max_output_tokens.",
+    max_output_tokens: "Maximum output tokens per turn (positive).",
+    system_prompt: "System prompt.",
+    system: "Deprecated alias for system_prompt.",
+    instructions: "Deprecated alias for system_prompt.",
+    cache: "Enable automatic prompt caching.",
+    max_history_turns: "Completed turns to resend, or :infinity.",
+    receive_timeout: "HTTP receive timeout in milliseconds.",
+    connect_timeout: "HTTP connect timeout in milliseconds.",
+    http_fn: "1-arity function replacing the HTTP call, for tests."
+  ]
+  # Set by the host, never by users.
+  @internal_options [:finch, :http_fn]
 
   defstruct [
     :api_key,
@@ -179,6 +218,21 @@ defmodule GenAgent.Backends.Anthropic do
           client_session_id: String.t(),
           messages: [message()]
         }
+
+  # Older supported core versions do not declare this optional callback.
+  if {:options_schema, 0} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  def options_schema do
+    Enum.map(@option_docs, fn {name, doc} ->
+      {type, values} = Map.get(@option_types, name, {:string, nil})
+      {name, %{type: type, values: values, doc: doc, internal: name in @internal_options}}
+    end)
+  end
+
+  # Every key start_session/1 accepts; options_schema/0 must describe each.
+  @doc false
+  def __option_keys__, do: @known_options
 
   @impl GenAgent.Backend
   def start_session(opts) do
