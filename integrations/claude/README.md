@@ -162,7 +162,8 @@ before any turn runs: an unsupported key returns
 `{:error, {:unknown_option, key}}`, and a malformed value (a bad
 `:permission_mode` or `:effort`, a non-binary `:json_schema`, a non-list
 `:allowed_tools`, `:disallowed_tools`, or `:tools`, and so on) returns
-`{:error, {:invalid_option, key, value}}`. A `nil` value is treated as unset.
+`{:error, {:invalid_option, key, value}}`. A `nil` value is treated as unset,
+except for `:stream_fn`, which rejects it.
 The lists below cover common options; the backend also accepts the other
 options handled by `ClaudeWrapper.Query.apply_opts/2` in its supported wrapper
 version.
@@ -231,19 +232,45 @@ version.
   Use the portable `GenAgent.start_agent/2` option on supported core releases. See
   [Resuming after an agent restart](#resuming-after-an-agent-restart).
 - `:session_id`, `:continue_session`, `:from_pr` -- applied to the first turn only.
+- `:fork_session` -- gives a resumed or continued conversation a new ID.
+
+Combinations the CLI cannot run are rejected: `:resume` with
+`:continue_session`, `:session_id` with either of them unless
+`:fork_session` is set, and `:fork_session` without `:resume` or
+`:continue_session`. Giving one of these four keys twice returns
+`{:error, {:duplicate_option, key}}`. `GenAgent.reset_session/2` drops all
+four, and `:from_pr`.
 
 **Streaming:**
 - `:include_partial_messages` -- streams text deltas as they arrive.
   Enabled by default.
 
-**No effect on the default streamed turn:**
-- `:timeout` -- `ClaudeWrapper.stream/2` does not apply it. Each turn is
-  bounded by a fixed idle deadline instead; see
-  [Cancellation and timeouts](#cancellation-and-timeouts). It reaches a
-  custom `:stream_fn`, which can read it.
+- `:max_line_bytes` -- largest CLI output line. The backend defaults to
+  64 MiB because a large file or image read arrives as one line; a longer
+  line fails the turn with `"line_limit"`. With non-empty `:runner_options`,
+  an over-long line is omitted and the turn fails with `"lines_dropped"`; to
+  report that, the successful result is delivered only once the CLI run has
+  ended. On that path the bound is copied into the options of the Forcola
+  runner, unless they set their own. Other runners get their options
+  unchanged and apply their own line bound.
+
+**Runner:**
+- `:runner` -- a `ClaudeWrapper.Runner` module for this agent, in place of
+  the application setting.
+- `:runner_options` -- keyword list for the runner. Only runners with
+  evidenced execution, such as Forcola, accept a non-empty list.
+
+**Other CLI flags:** `:permission_prompts`, `:restricted`,
+`:allow_dangerously_skip_permissions`, `:chrome`, `:autocompact`,
+`:advisor`, `:forward_subagent_text`, `:system_prompt_snapshot`,
+`:append_subagent_system_prompt`, `:append_subagent_system_prompt_file`,
+`:prompt_input`, and `:extra_args` (raw arguments, which can set any CLI
+flag, so treat them as sensitive).
+
+**No effect or deprecated:**
 - `:verbose` -- `ClaudeWrapper.stream/2` always passes `--verbose`, which
   stream-json output requires.
-- `:output_format` -- `ClaudeWrapper.stream/2` always uses `stream-json`.
+- `:output_format` -- deprecated. Streaming always uses `stream-json`.
 
 **Backend-only:**
 - `:stream_fn` -- a 2-arity function `(prompt, opts) -> Enumerable.t()`
@@ -299,36 +326,46 @@ what the agent can do depends on that host configuration.
 
 ### Environment and working directory
 
-The subprocess inherits the BEAM's full environment and current directory.
+The subprocess inherits the BEAM's environment and current directory.
 `:env` overrides individual variables on top of the inherited environment;
-it does not replace or sanitize the rest. Set `:cwd` (or `:working_dir`) to
-run the CLI in a specific directory instead of the BEAM's.
+it does not replace or sanitize the rest. Set `:working_dir` to run the CLI
+in a specific directory instead of the BEAM's.
+
+The exception is a mix release (`RELEASE_ROOT` is set): by default
+(`release_env: :scrub`) the wrapper removes the release's boot variables and
+`PATH` entries before applying `:env`. Pass `release_env: :inherit` to keep
+them.
 
 ### Cancellation and timeouts
 
-Two independent bounds apply to a turn:
+These bounds apply to a turn:
 
-- `ClaudeWrapper`'s runner ends the stream when the CLI writes no output
-  line for 300,000 ms (5 minutes). The deadline resets on each line and is
-  the same under the Port and Forcola runners. It is not configurable
-  through backend options; `:timeout` does not change it. The turn then
-  fails with reason `"stream_truncated"`. A tool call that runs longer than
-  five minutes without the CLI emitting output can end the turn this way.
+- `ClaudeWrapper` ends the stream when the CLI writes no output line for
+  `:idle_timeout_ms`. Without it, the gap is bounded by `:timeout`, or by
+  300,000 ms (5 minutes) when neither is set. The turn then fails with
+  reason `"stream_truncated"`, so raise `:idle_timeout_ms` for tool calls
+  that stay silent for longer. With `:runner_options`, see the runner's
+  documentation for its own bounds.
+- `:timeout`, when set, also bounds the whole run.
 - GenAgent's `:watchdog_ms` (a `start_agent/2` option, default ten
-  minutes) bounds the whole turn. A watchdog longer than five minutes does
-  not extend the idle deadline.
+  minutes) bounds the whole turn.
 
 On interrupt, watchdog, and stop, GenAgent cancels its prompt task. With
-the default Port runner this closes the pipes but does not guarantee that
-the CLI and the MCP servers it spawned have exited. The same applies when
-the idle deadline ends the stream. To terminate the whole
-process group, add `forcola` and select its runner:
+the default Port runner the CLI process is then signalled (SIGINT, SIGTERM,
+SIGKILL), but the MCP servers and other processes it spawned are not, and
+nothing waits for them to exit. The same applies when the idle deadline
+ends the stream. To terminate the whole
+process group, add `forcola` and select its runner, per agent with the
+`:runner` option or for the whole application:
 
 ```elixir
 # mix.exs
-{:forcola, "~> 0.4.0"}
+{:forcola, "~> 0.12"}
 
-# config/config.exs
+# per agent, in the options returned by init_agent/1
+[runner: ClaudeWrapper.Runner.Forcola]
+
+# or in config/config.exs
 config :claude_wrapper, runner: ClaudeWrapper.Runner.Forcola
 ```
 

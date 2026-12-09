@@ -17,13 +17,24 @@ defmodule GenAgent.Backends.Claude do
 
     * Config: `:binary` (a path or `:bundled`), `:working_dir` (deprecated
       alias `:cwd`), `:env` (a map or `{name, value}` list; `false` unsets),
-      `:timeout`, `:verbose`, `:debug`
+      `:timeout`, `:idle_timeout_ms`, `:max_line_bytes` (default 64 MiB),
+      `:release_env` (`:scrub`, the default, removes mix release boot
+      variables from the CLI's environment; `:inherit` keeps them),
+      `:runner`, `:runner_options`, `:verbose`, `:debug`
     * Query: every key `ClaudeWrapper.Query.apply_opts/2` handles, such as
       `:model`, `:system_prompt` (with deprecated `:system` and `:instructions`
       aliases), `:append_system_prompt`, `:settings`,
       `:max_turns`, `:max_budget_usd`, `:permission_mode`, `:effort`,
-      `:json_schema`, `:allowed_tools`, `:files`, `:output_format`,
-      `:include_partial_messages` (on by default)
+      `:json_schema`, `:allowed_tools`, `:files`, `:extra_args`,
+      `:include_partial_messages` (on by default). `:output_format` is
+      deprecated: streaming always uses stream-json.
+
+  A `nil` value is the same as leaving the option out, except for
+  `:stream_fn`, which rejects it. Session selectors the CLI cannot combine
+  are rejected: `:resume` with `:continue_session`, `:session_id` with
+  either unless `:fork_session` is set, and `:fork_session` without
+  `:resume` or `:continue_session`. Giving one of these four keys twice
+  returns `{:error, {:duplicate_option, key}}`.
 
   Plus a backend-only option:
 
@@ -52,14 +63,15 @@ defmodule GenAgent.Backends.Claude do
   result also stores session usage totals for calculating the next turn's usage.
 
   `reset_session/1` (called by `GenAgent.reset_session/2` while the agent is
-  idle) clears the captured id and usage baseline and drops `:session_id`, `:continue_session`,
-  `:from_pr`, and `:resume` from the session options, so the next turn starts a new
-  Claude conversation. Earlier conversations remain in Claude's own history.
+  idle) clears the captured id and usage baseline and drops `:session_id`,
+  `:continue_session`, `:from_pr`, `:resume` and `:fork_session` from the
+  session options, so the next turn starts a new Claude conversation.
+  Earlier conversations remain in Claude's own history.
 
   `terminate_session/1` has no native process to close. GenAgent cancels
-  its prompt task on interrupt, watchdog, stop, or agent death, but the
-  default Port runner closes pipes without guaranteeing that the CLI and
-  its subprocesses have exited. Choose a runner with process-group
+  its prompt task on interrupt, watchdog, stop, or agent death, and the
+  default Port runner then signals the CLI process only, without waiting
+  for it or its subprocesses to exit. Choose a runner with process-group
   termination when OS-level settlement is required.
   """
 
@@ -92,7 +104,7 @@ defmodule GenAgent.Backends.Claude do
 
       {:ok,
        %__MODULE__{
-         opts: opts |> normalize_system_prompt() |> normalize_opts(),
+         opts: opts |> drop_nils() |> normalize_system_prompt() |> normalize_opts(),
          stream_fn: stream_fn
        }}
     end
@@ -111,7 +123,10 @@ defmodule GenAgent.Backends.Claude do
         {:error, {:unsupported_option, :no_session_persistence}}
 
       true ->
-        with :ok <- validate_opts(opts), do: check_system_prompt(opts)
+        with :ok <- validate_opts(opts),
+             set = drop_nils(opts),
+             :ok <- check_system_prompt(set),
+             do: check_session_selectors(set)
     end
   end
 
@@ -129,7 +144,10 @@ defmodule GenAgent.Backends.Claude do
   end
 
   defp do_prompt(session, prompt, checkpoint) do
-    call_opts = merge_resume(session.opts, session.session_id)
+    call_opts =
+      session.opts
+      |> merge_resume(session.session_id)
+      |> bound_runner_lines()
 
     resumed? = Enum.any?([:resume, :continue_session, :from_pr], &Keyword.get(call_opts, &1))
     baseline = if resumed?, do: session.usage_baseline, else: :fresh
@@ -138,6 +156,7 @@ defmodule GenAgent.Backends.Claude do
       session.stream_fn.(prompt, call_opts)
       |> Stream.each(&checkpoint_raw(&1, checkpoint))
       |> EventTranslator.translate_stream(usage_baseline: baseline)
+      |> hold_result(runner_options(call_opts) not in [nil, []])
 
     {:ok, stream, session}
   rescue
@@ -172,14 +191,25 @@ defmodule GenAgent.Backends.Claude do
     do: @impl(GenAgent.Backend)
 
   def reset_session(%__MODULE__{} = session) do
-    opts = Keyword.drop(session.opts, [:session_id, :continue_session, :from_pr, :resume])
+    opts =
+      Keyword.drop(session.opts, [
+        :session_id,
+        :continue_session,
+        :from_pr,
+        :resume,
+        :fork_session
+      ])
+
     {:ok, %{session | session_id: nil, usage_baseline: nil, opts: opts}}
   end
 
   @impl GenAgent.Backend
   def resume_session(session_id, opts) when is_binary(session_id) do
-    with {:ok, session} <- start_session(opts) do
-      {:ok, %{session | session_id: session_id}}
+    # Check the selectors as the turns will send them, with `session_id` resumed.
+    resumed = if Keyword.keyword?(opts), do: merge_resume(opts, session_id), else: opts
+
+    with {:ok, session} <- start_session(resumed) do
+      {:ok, %{session | session_id: session_id, opts: Keyword.delete(session.opts, :resume)}}
     end
   end
 
@@ -190,11 +220,37 @@ defmodule GenAgent.Backends.Claude do
   # Options schema
   # ---------------------------------------------------------------------------
 
-  @permission_modes [:default, :accept_edits, :bypass_permissions, :plan, :dont_ask, :auto]
+  @permission_modes [:default, :accept_edits, :bypass_permissions, :plan, :dont_ask, :auto] ++
+                      [:manual]
   @efforts [:low, :medium, :high, :xhigh, :max]
   @input_formats [:text, :stream_json]
   @output_formats [:text, :json, :stream_json]
   @hermetic_modes [:full, :project]
+
+  # Atom options with a closed set of values.
+  @enum_opts [
+    input_format: @input_formats,
+    output_format: @output_formats,
+    permission_mode: @permission_modes,
+    effort: @efforts,
+    release_env: [:scrub, :inherit],
+    prompt_input: [:stdin, :argv],
+    permission_prompts: [:host, :none],
+    system_prompt_snapshot: [:on, :off]
+  ]
+  @enum_keys Keyword.keys(@enum_opts)
+
+  @positive_integer_opts [
+    :timeout,
+    :idle_timeout_ms,
+    :max_line_bytes,
+    :max_turns,
+    :max_thinking_tokens
+  ]
+
+  # Tool results (large file or image reads) arrive as one stdout line, so the
+  # wrapper's 1 MiB default fails ordinary turns.
+  @default_max_line_bytes 64 * 1024 * 1024
 
   # Set by the backend or the host, never by users.
   @internal_opts [:stream_fn, :resume, :session_id, :continue_session, :no_session_persistence]
@@ -229,7 +285,16 @@ defmodule GenAgent.Backends.Claude do
     :safe_mode,
     :hermetic,
     :from_pr,
-    :worktree
+    :worktree,
+    :runner,
+    :runner_options,
+    :release_env,
+    :extra_args,
+    :permission_prompts,
+    :allow_dangerously_skip_permissions,
+    :restricted,
+    :chrome,
+    :append_subagent_system_prompt_file
   ]
 
   @option_docs [
@@ -237,7 +302,12 @@ defmodule GenAgent.Backends.Claude do
     working_dir: "Directory the CLI runs in.",
     cwd: "Deprecated alias for working_dir.",
     env: "Environment variables as a map or {name, value} list; false unsets one.",
-    timeout: "CLI timeout in milliseconds (positive).",
+    timeout: "Bound on a whole turn and on each gap in its output, in milliseconds.",
+    idle_timeout_ms: "Longest gap between output lines in milliseconds (positive).",
+    max_line_bytes: "Largest CLI output line in bytes (positive; default 64 MiB).",
+    release_env: "Whether mix release boot variables are removed (:scrub) or kept.",
+    runner: "ClaudeWrapper.Runner module that runs the CLI for this agent.",
+    runner_options: "Keyword list of options for the runner.",
     verbose: "Enable verbose CLI output.",
     debug: "Enable CLI debug output.",
     debug_filter: "Categories to include in debug output.",
@@ -273,12 +343,24 @@ defmodule GenAgent.Backends.Claude do
     agents_json: "JSON definitions of custom agents.",
     setting_sources: "Comma-separated setting sources to load.",
     settings: "Settings file path or JSON.",
-    output_format: "CLI output format.",
+    output_format: "Deprecated: streaming always uses stream-json.",
     input_format: "CLI input format.",
     include_partial_messages: "Stream partial messages. On by default.",
     include_hook_events: "Include hook events in the output.",
     replay_user_messages: "Echo user messages back on the output stream.",
-    prompt_suggestions: "Emit prompt suggestions.",
+    prompt_suggestions: "Emit prompt suggestions; false turns them off.",
+    prompt_input: "Send the prompt on stdin (default) or in argv.",
+    permission_prompts: "Where permission prompts go.",
+    allow_dangerously_skip_permissions: "Make permission bypass available without enabling it.",
+    restricted: "Run in the CLI's restricted mode.",
+    chrome: "Turn the Chrome integration on or off.",
+    forward_subagent_text: "Include subagent text in the output stream.",
+    system_prompt_snapshot: "Control system prompt snapshot reuse.",
+    autocompact: "Auto-compaction threshold: :auto or a token count.",
+    append_subagent_system_prompt: "Text appended to every subagent's system prompt.",
+    append_subagent_system_prompt_file: "File appended to every subagent's system prompt.",
+    advisor: "Advisor model.",
+    extra_args: "Raw CLI arguments appended to the command.",
     brief: "Enable the CLI's brief mode.",
     bare: "Run in minimal mode without automatic discovery.",
     safe_mode: "Run with customizations disabled.",
@@ -342,7 +424,10 @@ defmodule GenAgent.Backends.Claude do
     :from_pr,
     :debug_filter,
     :debug_file,
-    :name
+    :name,
+    :append_subagent_system_prompt,
+    :append_subagent_system_prompt_file,
+    :advisor
   ]
   @boolean_opts [
     :debug,
@@ -361,7 +446,11 @@ defmodule GenAgent.Backends.Claude do
     :disable_slash_commands,
     :include_hook_events,
     :safe_mode,
-    :exclude_dynamic_system_prompt_sections
+    :exclude_dynamic_system_prompt_sections,
+    :restricted,
+    :allow_dangerously_skip_permissions,
+    :forward_subagent_text,
+    :chrome
   ]
   @list_opts [:tools, :allowed_tools, :disallowed_tools, :files, :plugin_dirs, :plugin_urls]
   @binary_or_list_opts [:add_dir, :mcp_config, :betas]
@@ -369,19 +458,18 @@ defmodule GenAgent.Backends.Claude do
                 @boolean_opts ++
                 @list_opts ++
                 @binary_or_list_opts ++
+                @enum_keys ++
+                @positive_integer_opts ++
                 [
                   :binary,
                   :env,
-                  :timeout,
-                  :output_format,
-                  :input_format,
-                  :max_turns,
                   :max_budget_usd,
-                  :max_thinking_tokens,
-                  :permission_mode,
-                  :effort,
                   :hermetic,
-                  :worktree
+                  :worktree,
+                  :runner,
+                  :runner_options,
+                  :autocompact,
+                  :extra_args
                 ]
 
   # Every key start_session/1 accepts; options_schema/0 must describe each.
@@ -393,16 +481,14 @@ defmodule GenAgent.Backends.Claude do
   defp option_type(:binary), do: {[:string, :atom], [:bundled]}
   defp option_type(:worktree), do: {[:boolean, :string], nil}
   defp option_type(:hermetic), do: {[:boolean, :atom], @hermetic_modes}
-  defp option_type(:permission_mode), do: {:atom, @permission_modes}
-  defp option_type(:effort), do: {:atom, @efforts}
-  defp option_type(:input_format), do: {:atom, @input_formats}
-  defp option_type(:output_format), do: {:atom, @output_formats}
+  defp option_type(key) when key in @enum_keys, do: {:atom, @enum_opts[key]}
+  defp option_type(:runner), do: {:atom, nil}
+  defp option_type(key) when key in [:runner_options, :extra_args], do: {:list, nil}
+  defp option_type(:autocompact), do: {[:integer, :atom], [:auto]}
   defp option_type(:env), do: {[:string_pairs, :map], nil}
   defp option_type(:max_budget_usd), do: {:number, nil}
   defp option_type(:stream_fn), do: {:any, nil}
-
-  defp option_type(key) when key in [:timeout, :max_turns, :max_thinking_tokens],
-    do: {:integer, nil}
+  defp option_type(key) when key in @positive_integer_opts, do: {:integer, nil}
 
   defp option_type(key) when key in @binary_opts, do: {:string, nil}
   defp option_type(key) when key in @boolean_opts, do: {:boolean, nil}
@@ -427,23 +513,24 @@ defmodule GenAgent.Backends.Claude do
   defp validate_opt(:binary, v), do: check(:binary, v, v == :bundled or is_binary(v))
   defp validate_opt(:worktree, v), do: check(:worktree, v, is_boolean(v) or is_binary(v))
 
-  defp validate_opt(:max_thinking_tokens, v),
-    do: check(:max_thinking_tokens, v, is_integer(v) and v > 0)
+  defp validate_opt(key, v) when key in @enum_keys, do: check(key, v, v in @enum_opts[key])
 
-  defp validate_opt(:input_format, v), do: check(:input_format, v, v in @input_formats)
-  defp validate_opt(:permission_mode, v), do: check(:permission_mode, v, v in @permission_modes)
-  defp validate_opt(:effort, v), do: check(:effort, v, v in @efforts)
+  defp validate_opt(key, v) when key in @positive_integer_opts,
+    do: check(key, v, positive_integer?(v))
 
   defp validate_opt(:hermetic, v),
     do: check(:hermetic, v, is_boolean(v) or v in @hermetic_modes)
 
-  defp validate_opt(:max_turns, v), do: check(:max_turns, v, is_integer(v) and v > 0)
   defp validate_opt(:max_budget_usd, v), do: check(:max_budget_usd, v, is_number(v) and v > 0)
-  defp validate_opt(:timeout, v), do: check(:timeout, v, is_integer(v) and v > 0)
   defp validate_opt(:env, v), do: check(:env, v, valid_env?(v))
+  defp validate_opt(:runner, v), do: check(:runner, v, is_atom(v) and not is_boolean(v))
+  defp validate_opt(:runner_options, v), do: check(:runner_options, v, unique_keyword?(v))
 
-  defp validate_opt(:output_format, v),
-    do: check(:output_format, v, v in @output_formats)
+  defp validate_opt(:autocompact, v),
+    do: check(:autocompact, v, v == :auto or positive_integer?(v))
+
+  defp validate_opt(:extra_args, v),
+    do: check(:extra_args, v, binary_list?(v) and "--" not in v)
 
   defp validate_opt(key, v) when key in @binary_opts, do: check(key, v, is_binary(v))
   defp validate_opt(key, v) when key in @boolean_opts, do: check(key, v, is_boolean(v))
@@ -471,10 +558,22 @@ defmodule GenAgent.Backends.Claude do
 
   defp valid_env_entries?(env) do
     Enum.all?(env, fn
-      {key, value} -> (is_binary(key) or is_atom(key)) and (is_binary(value) or value == false)
+      {key, value} -> valid_env_name?(key) and (is_binary(value) or value == false)
       _ -> false
     end)
   end
+
+  defp valid_env_name?(name) when is_atom(name), do: valid_env_name?(Atom.to_string(name))
+
+  defp valid_env_name?(name) when is_binary(name),
+    do: name != "" and not String.contains?(name, "=")
+
+  defp valid_env_name?(_name), do: false
+
+  defp positive_integer?(v), do: is_integer(v) and v > 0
+
+  defp unique_keyword?(v),
+    do: Keyword.keyword?(v) and Enum.uniq(Keyword.keys(v)) == Keyword.keys(v)
 
   defp binary_list?(v), do: is_list(v) and Enum.all?(v, &is_binary/1)
 
@@ -501,6 +600,38 @@ defmodule GenAgent.Backends.Claude do
     end
   end
 
+  @selector_keys [:resume, :continue_session, :session_id, :fork_session]
+
+  # The wrapper raises on these combinations only once the stream is consumed.
+  # It applies every occurrence of a repeated key while opts[key] reads the
+  # first, so repeats are rejected too.
+  defp check_session_selectors(opts) do
+    keys = Keyword.keys(opts)
+
+    case Enum.find(keys -- Enum.uniq(keys), &(&1 in @selector_keys)) do
+      nil -> check_selector_values(opts)
+      key -> {:error, {:duplicate_option, key}}
+    end
+  end
+
+  defp check_selector_values(opts) do
+    selectors =
+      Enum.filter([:resume, :continue_session], &(opts[&1] not in [nil, false]))
+
+    check_selectors(selectors, opts[:session_id], opts[:fork_session] == true)
+  end
+
+  defp check_selectors([_, _] = both, _session_id, _fork?),
+    do: {:error, {:conflicting_options, both}}
+
+  defp check_selectors([], _session_id, true),
+    do: {:error, {:invalid_option, :fork_session, true}}
+
+  defp check_selectors([selector], session_id, false) when session_id != nil,
+    do: {:error, {:conflicting_options, [:session_id, selector]}}
+
+  defp check_selectors(_selectors, _session_id, _fork?), do: :ok
+
   # Assumes check_system_prompt/1 passed, so every present value is the same.
   defp normalize_system_prompt(opts) do
     case Enum.filter(@system_prompt_keys, &Keyword.has_key?(opts, &1)) do
@@ -520,8 +651,18 @@ defmodule GenAgent.Backends.Claude do
     end
   end
 
+  # The wrapper raises on nil for several options, so nil means unset.
+  defp drop_nils(opts), do: Enum.reject(opts, fn {_key, value} -> is_nil(value) end)
+
   defp normalize_opts(opts) do
-    opts = Keyword.put_new(opts, :include_partial_messages, true)
+    opts =
+      opts
+      |> Keyword.put_new(:include_partial_messages, true)
+      |> Keyword.put_new(:max_line_bytes, @default_max_line_bytes)
+      |> normalize_env()
+
+    if Keyword.has_key?(opts, :output_format),
+      do: Logger.warning(":output_format is deprecated; streaming always uses stream-json")
 
     case Keyword.pop(opts, :cwd) do
       {nil, rest} ->
@@ -532,6 +673,58 @@ defmodule GenAgent.Backends.Claude do
         Keyword.put_new(rest, :working_dir, cwd)
     end
   end
+
+  # The wrapper takes only a list with string names.
+  defp normalize_env(opts) do
+    case Keyword.fetch(opts, :env) do
+      {:ok, env} ->
+        Keyword.put(opts, :env, Enum.map(env, fn {name, value} -> {to_string(name), value} end))
+
+      :error ->
+        opts
+    end
+  end
+
+  defp runner_options(opts),
+    do: opts[:runner_options] || Application.get_env(:claude_wrapper, :runner_options, [])
+
+  # With runner options the wrapper takes the line bound from them and ignores
+  # the config's, so copy it there for Forcola. Other runners may reject a key
+  # they do not know. Empty options stay empty: adding one would require a
+  # runner that supports evidenced execution.
+  defp bound_runner_lines(opts) do
+    runner = opts[:runner] || Application.get_env(:claude_wrapper, :runner)
+
+    case {runner, runner_options(opts)} do
+      {ClaudeWrapper.Runner.Forcola, [_ | _] = options} ->
+        bounded = Keyword.put_new(options, :max_line_bytes, opts[:max_line_bytes])
+        Keyword.put(opts, :runner_options, bounded)
+
+      _ ->
+        opts
+    end
+  end
+
+  # With runner options the wrapper reports dropped lines after the result, and
+  # GenAgent stops at the first terminal event. Hold a successful result until
+  # the stream ends so that a drop becomes the turn's error.
+  defp hold_result(stream, false), do: stream
+
+  defp hold_result(stream, true) do
+    Stream.transform(stream, fn -> nil end, &hold_event/2, &release_result/1, fn _ -> :ok end)
+  end
+
+  defp hold_event(%{kind: :result} = result, nil), do: {[], result}
+  defp hold_event(event, nil), do: {[event], nil}
+
+  defp hold_event(%{kind: :error, data: %{data: %{"error" => "lines_dropped"}}} = error, _held),
+    do: {[error], :dropped}
+
+  # Anything else after the result would not have been read without the hold.
+  defp hold_event(_event, held), do: {[], held}
+
+  defp release_result(%{kind: :result} = result), do: {[result], nil}
+  defp release_result(state), do: {[], state}
 
   defp merge_resume(opts, nil), do: opts
 

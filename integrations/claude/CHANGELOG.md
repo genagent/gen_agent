@@ -2,11 +2,29 @@
 
 ## Unreleased
 
+Upgrade notes:
+
+* **Breaking:** requires `claude_wrapper ~> 0.20.0`; 0.15.2 through 0.17.x are no longer supported.
+* Hosts using Forcola need `forcola ~> 0.12`. `codex_wrapper` 0.8.1 requires `forcola ~> 0.7.0`, so a host using both adapters with Forcola cannot resolve dependencies until the Codex adapter also moves.
+* The built-in runners now send the prompt on stdin. An executable shim set as `:binary` must read it there, or set `prompt_input: :argv`. Custom runners still receive it in argv.
+* When preparing the stdin launch fails, the turn fails with `"spawn_rejected"`.
+* `:hermetic` now also turns off Claude Code auto-memory.
+* When a Port run ends early (interrupt, watchdog, stop, idle deadline), the CLI's process ID is now signalled: SIGINT, then SIGTERM, then SIGKILL. Its subprocesses are not signalled.
+* Hosts that consume wrapper telemetry get `[:claude_wrapper, :rate_limit]` from streamed turns. The wrapper's new permission and interrupt events come from `DuplexSession`, which this backend does not use.
+* In a mix release, release boot variables are now removed from the CLI's environment. Use `release_env: :inherit` to keep them.
+* **Breaking:** `start_session/1` and `check_options/1` now reject `:resume` with `:continue_session`, `:session_id` with either without `:fork_session`, `:fork_session` without either, and any of those four keys given twice.
+* `reset_session/1` now also drops `:fork_session`.
+* `:timeout` bounds streamed turns. This is new only for hosts coming from `claude_wrapper` 0.15.2.
+* `:output_format` is deprecated.
+
+Changes:
+
 * **claude:** use the CLI's per-result tokens and cost, including on cold
   resumes and error results. Keep a session baseline for older CLI results
   and fall back to top-level usage when their cumulative counters decrease.
   See [Migrating usage accounting](README.md#migrating-usage-accounting).
-
+* Add `:runner`, `:runner_options`, `:idle_timeout_ms`, `:max_line_bytes` (default 64 MiB), `:release_env`, `:extra_args` and the other new query options.
+* Fix `nil` list options, map `:env` and atom variable names raising on every turn.
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
 ## [0.5.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.4.0...gen_agent_claude-v0.5.0) (2026-10-28)
