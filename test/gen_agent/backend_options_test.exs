@@ -15,7 +15,9 @@ defmodule GenAgent.BackendOptionsTest do
         items: spec(:list),
         meta: spec(:map),
         hook: %{spec(:any) | internal: true},
-        limit: spec([:integer, :atom], [:infinity])
+        limit: spec([:integer, :atom], [:infinity]),
+        pairs: spec(:string_pairs),
+        optional: Map.put(spec(:atom), :nullable, true)
       ]
     end
 
@@ -25,6 +27,15 @@ defmodule GenAgent.BackendOptionsTest do
 
   defmodule Undescribed do
     def start_session(_opts), do: raise("must not be called")
+  end
+
+  defmodule Checked do
+    def options_schema, do: Described.options_schema()
+    def check_options(opts), do: if(opts[:count] == 0, do: {:error, :zero}, else: :ok)
+  end
+
+  defmodule CheckedOnly do
+    def check_options(_opts), do: :ok
   end
 
   describe "options_schema/1" do
@@ -37,8 +48,9 @@ defmodule GenAgent.BackendOptionsTest do
       assert Backend.options_schema(GenAgent.NoSuchBackend) == nil
     end
 
-    test "the callback is optional" do
+    test "the callbacks are optional" do
       assert {:options_schema, 0} in Backend.behaviour_info(:optional_callbacks)
+      assert {:check_options, 1} in Backend.behaviour_info(:optional_callbacks)
     end
   end
 
@@ -62,8 +74,30 @@ defmodule GenAgent.BackendOptionsTest do
       assert Backend.validate_options(Described, []) == :ok
     end
 
-    test "treats nil as unset" do
-      assert Backend.validate_options(Described, name: nil, mode: nil) == :ok
+    test "accepts nil only for nullable options" do
+      assert Backend.validate_options(Described, optional: nil) == :ok
+
+      for key <- [:name, :tag, :hook] do
+        assert Backend.validate_options(Described, [{key, nil}]) ==
+                 {:error, {:invalid_option, key, nil}}
+      end
+    end
+
+    test "accepts only lists of string tuples as string pairs" do
+      assert Backend.validate_options(Described, pairs: [{"A", "1"}]) == :ok
+      assert Backend.validate_options(Described, pairs: []) == :ok
+
+      for value <- [[["A", "1"]], [{:a, "1"}], [{"A", false}], %{"A" => "1"}, [{"A", "1"} | :x]] do
+        assert Backend.validate_options(Described, pairs: value) ==
+                 {:error, {:invalid_option, :pairs, value}}
+      end
+    end
+
+    test "uses check_options/1 instead of the schema when exported" do
+      assert Backend.validate_options(Checked, count: 0) == {:error, :zero}
+      assert Backend.validate_options(Checked, count: "not checked by the schema") == :ok
+      assert Backend.validate_options(CheckedOnly, anything: 1) == :ok
+      assert Backend.validate_options(CheckedOnly, :no) == {:error, {:invalid_options, :no}}
     end
 
     test "rejects values of the wrong type or not among the allowed atoms" do

@@ -13,7 +13,8 @@ defmodule GenAgent.Backend do
   once when the agent boots, `prompt/2` (or optional `prompt/3`) on each turn, and
   `terminate_session/1` from its termination callback. These three callbacks
   are required; `prompt/3`, `checkpoint_session/2`, `update_session/2`,
-  `resume_session/2`, `reset_session/1`, and `options_schema/0` are optional.
+  `resume_session/2`, `reset_session/1`, `options_schema/0`, and
+  `check_options/1` are optional.
 
   ## Describing options
 
@@ -22,6 +23,47 @@ defmodule GenAgent.Backend do
   convert external input such as JSON strings to the right values, hide
   the ones it manages itself, and check them with `validate_options/2`
   without starting a session.
+
+  A schema describes the shape of each value. It cannot express ranges,
+  conflicts between options or string formats, so a backend should also
+  implement `c:check_options/1` and call it from `start_session/1`.
+
+  ### Converting external input
+
+  Input such as JSON has no atoms or tuples, so a host converts it using
+  the schema:
+
+    * `:atom` with `:values` - match the string against the listed atoms,
+      for example `Enum.find(values, &(Atom.to_string(&1) == input))`.
+    * `:atom` without `:values` - the schema does not bound the input. Keep
+      an explicit allowlist in the host, or pass the string when the type
+      also includes `:string`. Never call `String.to_atom/1` on input, as
+      atoms are not garbage collected.
+    * `:string_pairs` - the JSON form is an array of two-string arrays,
+      such as `[["NAME", "value"]]`. Convert each to a `{name, value}`
+      tuple. A JSON object is the form for `:map`, where listed.
+
+  ## Trust boundary
+
+  Backend options are trusted configuration. They can choose which
+  program runs, where prompts and credentials are sent, which local files
+  are read and what the agent is allowed to do. Neither `options_schema/0`
+  nor `validate_options/2` makes a value safe; they only describe and
+  check it.
+
+  A host that takes options from someone less trusted than itself should:
+
+    * reject every `internal: true` option;
+    * reject every `sensitive: true` option by default, and enable one
+      only deliberately, restricting its values (for example to a list of
+      approved base URLs or directories);
+    * keep values of sensitive options out of logs, listings and error
+      messages shown to others, including the value carried by an
+      `{:invalid_option, key, value}` error;
+    * treat every option of a backend without a schema as sensitive.
+
+  The flags are advice from the backend author. An unmarked option is not
+  a guarantee of safety.
 
   ## Session values
 
@@ -66,9 +108,20 @@ defmodule GenAgent.Backend do
   @typedoc "Opaque session term owned by the backend."
   @type session :: term()
 
-  @typedoc "A kind of value an option takes. `:number` is an integer or a float."
+  @typedoc """
+  A kind of value an option takes. `:number` is an integer or a float.
+  `:string_pairs` is a list of `{string, string}` tuples.
+  """
   @type option_type ::
-          :string | :integer | :number | :boolean | :atom | :list | :map | :any
+          :string
+          | :integer
+          | :number
+          | :boolean
+          | :atom
+          | :list
+          | :string_pairs
+          | :map
+          | :any
 
   @typedoc """
   Description of one option.
@@ -80,12 +133,19 @@ defmodule GenAgent.Backend do
     * `:doc` - a human-readable description.
     * `:internal` - `true` when the option is managed by core, the host or
       the backend and must not be offered to users.
+    * `:nullable` - `true` when an explicit `nil` is accepted. Defaults to
+      `false`.
+    * `:sensitive` - `true` when the value affects endpoints, credentials,
+      code that runs, files that are accessed or the agent's permissions.
+      See "Trust boundary" in the module docs. Defaults to `false`.
   """
   @type option_spec :: %{
-          type: option_type() | [option_type()],
-          values: [atom()] | nil,
-          doc: String.t(),
-          internal: boolean()
+          required(:type) => option_type() | [option_type()],
+          required(:values) => [atom()] | nil,
+          required(:doc) => String.t(),
+          required(:internal) => boolean(),
+          optional(:nullable) => boolean(),
+          optional(:sensitive) => boolean()
         }
 
   @typedoc "Option descriptions keyed by option name."
@@ -192,7 +252,22 @@ defmodule GenAgent.Backend do
   """
   @callback options_schema() :: options_schema()
 
+  @doc """
+  Run every deterministic check `start_session/1` makes on `opts`.
+
+  The callback must be pure: no credential or environment lookup, no
+  filesystem, network or process setup, and no logging. `start_session/1`
+  should call it first, so that the two cannot disagree. Checks that need
+  the outside world, such as a missing API key, stay in `start_session/1`.
+
+  A non-keyword `opts` returns `{:error, {:invalid_options, opts}}`.
+
+  Optional. Without it, `validate_options/2` checks against the schema.
+  """
+  @callback check_options(opts :: keyword()) :: :ok | {:error, term()}
+
   @optional_callbacks [
+    check_options: 1,
     options_schema: 0,
     prompt: 3,
     checkpoint_session: 2,
@@ -213,46 +288,50 @@ defmodule GenAgent.Backend do
   end
 
   @doc """
-  Check `opts` against the schema of `backend` without starting anything.
+  Check `opts` for `backend` without starting anything.
+
+  Uses the backend's `c:check_options/1` when it is exported, and
+  otherwise checks `opts` against its `c:options_schema/0`.
 
   Returns:
 
-    * `:ok` - every key is in the schema and every value has a listed
-      type and, for atoms, an allowed value.
-    * `:unknown` - `backend` has no schema, so nothing was checked.
+    * `:ok` - the options passed.
+    * `:unknown` - `backend` has neither callback, so nothing was checked.
     * `{:error, {:invalid_options, opts}}` - `opts` is not a keyword list.
-    * `{:error, {:unknown_option, key}}` - `key` is not in the schema.
-    * `{:error, {:invalid_option, key, value}}` - wrong type or atom.
+    * `{:error, reason}` - the first problem found. The schema check
+      returns `{:unknown_option, key}` or `{:invalid_option, key, value}`;
+      `c:check_options/1` may return other reasons.
 
-  The first problem found is returned. A `nil` value means "not set" and
-  is accepted for any listed key. Some backends reject an explicit `nil`
-  in `start_session/1`, so drop unset keys before starting a session.
-  Internal options are checked like any other; rejecting them from user
-  input is up to the host, using the `:internal` flag.
+  The schema check accepts `nil` only for `nullable: true` options, and
+  does not express ranges, string formats, conflicts between options or
+  the contents of `:list` and `:map` values. Internal and sensitive
+  options are checked like any other; rejecting them from user input is up
+  to the host.
 
-  `:ok` does not guarantee that `start_session/1` succeeds. The schema
-  does not express ranges, list contents, string formats, conflicts
-  between options or required credentials.
+  `:ok` does not guarantee that `start_session/1` succeeds: credentials,
+  executables and the provider are not checked.
   """
-  @spec validate_options(module(), keyword()) ::
-          :ok
-          | :unknown
-          | {:error,
-             {:invalid_options, term()}
-             | {:unknown_option, atom()}
-             | {:invalid_option, atom(), term()}}
+  @spec validate_options(module(), keyword()) :: :ok | :unknown | {:error, term()}
   def validate_options(backend, opts) when is_atom(backend) do
-    case options_schema(backend) do
-      nil -> :unknown
-      schema -> check_options(schema, opts)
+    cond do
+      Code.ensure_loaded?(backend) and function_exported?(backend, :check_options, 1) ->
+        with_keyword(opts, &backend.check_options/1)
+
+      schema = options_schema(backend) ->
+        with_keyword(opts, &check_schema(schema, &1))
+
+      true ->
+        :unknown
     end
   end
 
-  defp check_options(schema, opts) do
+  defp with_keyword(opts, check) do
     if Keyword.keyword?(opts),
-      do: Enum.find_value(opts, :ok, &option_error(schema, &1)),
+      do: check.(opts),
       else: {:error, {:invalid_options, opts}}
   end
+
+  defp check_schema(schema, opts), do: Enum.find_value(opts, :ok, &option_error(schema, &1))
 
   defp option_error(schema, {key, value}) do
     case Keyword.fetch(schema, key) do
@@ -264,10 +343,10 @@ defmodule GenAgent.Backend do
     end
   end
 
-  defp valid_option?(_spec, nil), do: true
+  defp valid_option?(spec, nil), do: Map.get(spec, :nullable, false)
 
-  defp valid_option?(%{type: type, values: values}, value) do
-    type |> List.wrap() |> Enum.any?(&of_type?(&1, value, values))
+  defp valid_option?(%{type: type} = spec, value) do
+    type |> List.wrap() |> Enum.any?(&of_type?(&1, value, spec[:values]))
   end
 
   defp of_type?(:string, value, _values), do: is_binary(value)
@@ -277,6 +356,14 @@ defmodule GenAgent.Backend do
   defp of_type?(:atom, value, nil), do: is_atom(value)
   defp of_type?(:atom, value, values), do: value in values
   defp of_type?(:list, value, _values), do: is_list(value)
+  defp of_type?(:string_pairs, value, _values), do: string_pairs?(value)
   defp of_type?(:map, value, _values), do: is_map(value)
   defp of_type?(:any, _value, _values), do: true
+
+  defp string_pairs?([]), do: true
+
+  defp string_pairs?([{name, value} | rest]) when is_binary(name) and is_binary(value),
+    do: string_pairs?(rest)
+
+  defp string_pairs?(_value), do: false
 end

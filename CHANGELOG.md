@@ -11,7 +11,7 @@
 * **core:** add a portable `:resume` option to `GenAgent.start_agent/2` for continuing a stored backend session.
 
 * **core:** add `GenAgent.Client.notify/2` for best-effort notification to a captured local PID, rejecting an already dead PID without Registry lookup or replacement delivery.
-* **core:** add the optional `options_schema/0` callback to `GenAgent.Backend` so backends can describe their options, with `GenAgent.Backend.options_schema/1` and `GenAgent.Backend.validate_options/2` to read the schema and check options without starting a session.
+* **core:** add the optional `options_schema/0` callback to `GenAgent.Backend` so backends can describe their options, with `GenAgent.Backend.options_schema/1` and `GenAgent.Backend.validate_options/2` to read the schema and check options without starting a session. The optional `check_options/1` callback lets a backend share its own checks with `start_session/1`, and descriptors can mark options `nullable` or `sensitive`.
 
 ## [0.12.0](https://github.com/genagent/gen_agent/compare/v0.11.0...v0.12.0) (2026-11-01)
 
