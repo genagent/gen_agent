@@ -24,7 +24,33 @@ defmodule GenAgent.Backends.ClaudeOptionsSchemaTest do
     {[no_session_persistence: true], false},
     {[system: "a", instructions: "b"], false},
     {[nope: 1], false},
-    {%{model: "m"}, false}
+    {%{model: "m"}, false},
+    {[allowed_tools: nil, tools: nil, files: nil, add_dir: nil, mcp_config: nil], true},
+    {[runner: ClaudeWrapper.Runner.Forcola, runner_options: [kill_grace_ms: 1]], true},
+    {[idle_timeout_ms: 1, max_line_bytes: 1, release_env: :inherit], true},
+    {[permission_mode: :manual, autocompact: :auto, chrome: false], true},
+    {[extra_args: ["--x"], prompt_input: :argv, permission_prompts: :none], true},
+    {[runner: "Forcola"], false},
+    {[runner_options: [a: 1, a: 2]], false},
+    {[max_line_bytes: 0], false},
+    {[idle_timeout_ms: -1], false},
+    {[release_env: :keep], false},
+    {[extra_args: ["--"]], false},
+    {[autocompact: 0], false},
+    {[env: [{"A=B", "1"}]], false},
+    {[fork_session: true], false},
+    {[fork_session: true, resume: "a"], true},
+    {[fork_session: true, continue_session: true], true},
+    {[session_id: "a", resume: "b"], false},
+    {[session_id: "a", continue_session: true], false},
+    {[session_id: "a", resume: "b", fork_session: true], true},
+    {[resume: "a", continue_session: true], false},
+    {[resume: "a", continue_session: false], true},
+    {[continue_session: false, continue_session: true, resume: "old"], false},
+    {[fork_session: false, fork_session: true], false},
+    {[session_id: "a", session_id: "b"], false},
+    {[resume: nil, resume: "a"], true},
+    {[system_prompt: nil, instructions: "policy"], true}
   ]
 
   def stream(_prompt), do: []
@@ -86,6 +112,79 @@ defmodule GenAgent.Backends.ClaudeOptionsSchemaTest do
     end
 
     refute schema[:model].sensitive
+  end
+
+  test "nil options are dropped from the session" do
+    {:ok, session} = Claude.start_session(allowed_tools: nil, json_schema: nil, model: nil)
+
+    assert Enum.sort(session.opts) ==
+             [include_partial_messages: true, max_line_bytes: 67_108_864]
+  end
+
+  test "marks runner and permission options sensitive" do
+    schema = Claude.options_schema()
+
+    for name <- [:runner, :runner_options, :extra_args, :release_env, :permission_prompts] do
+      assert schema[name].sensitive, inspect(name)
+    end
+  end
+
+  test "resume_session/2 checks selectors against the resumed conversation" do
+    assert {:ok, session} = Claude.resume_session("id", fork_session: true)
+    assert session.session_id == "id"
+    assert session.opts[:fork_session]
+    assert {:ok, _} = Claude.resume_session("id", session_id: "a", continue_session: true)
+  end
+
+  test "a nil system prompt alias is ignored" do
+    {:ok, session} = Claude.start_session(system_prompt: nil, instructions: "policy")
+
+    assert session.opts[:system_prompt] == "policy"
+  end
+
+  test "the line bound is added to Forcola's runner options only" do
+    test = self()
+
+    stream_fn = fn _prompt, opts ->
+      send(test, {:opts, opts})
+      []
+    end
+
+    for {runner, expected} <- [
+          {ClaudeWrapper.Runner.Forcola, [max_line_bytes: 67_108_864, custom: 1]},
+          {SomeCustomRunner, [custom: 1]}
+        ] do
+      {:ok, session} =
+        Claude.start_session(runner: runner, runner_options: [custom: 1], stream_fn: stream_fn)
+
+      {:ok, _stream, _session} = Claude.prompt(session, "p")
+
+      assert_received {:opts, opts}
+      assert Enum.sort(opts[:runner_options]) == Enum.sort(expected)
+    end
+  end
+
+  test "reset_session/1 does not leave a fork without a conversation" do
+    test = self()
+
+    stream_fn = fn _prompt, opts ->
+      send(test, {:opts, opts})
+      []
+    end
+
+    {:ok, session} = Claude.start_session(resume: "a", fork_session: true, stream_fn: stream_fn)
+    {:ok, session} = Claude.reset_session(session)
+    {:ok, _stream, _session} = Claude.prompt(session, "p")
+
+    assert_received {:opts, opts}
+    refute Keyword.has_key?(opts, :fork_session)
+
+    session = Claude.update_session(session, %{session_id: "new"})
+    {:ok, _stream, _session} = Claude.prompt(session, "q")
+
+    assert_received {:opts, opts}
+    assert opts[:resume] == "new"
+    refute Keyword.has_key?(opts, :fork_session)
   end
 
   # The helper is absent from older supported core versions.

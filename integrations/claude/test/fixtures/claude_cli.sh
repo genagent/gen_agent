@@ -15,7 +15,26 @@ if [ -n "${GEN_AGENT_RECORDING-}" ]; then
   exit "$GEN_AGENT_RECORDING_EXIT_STATUS"
 fi
 
-case "$*" in
+# Capture stdin byte for byte. Read it only here: replaying a recording above
+# must not wait for stdin, which System.cmd/3 never closes.
+cat > "$fixture_dir/$mode.stdin"
+
+# The scenario comes from the prompt: after "--" with prompt_input: :argv,
+# otherwise on stdin.
+prompt=$(cat "$fixture_dir/$mode.stdin")
+separator=
+for arg in "$@"; do
+  if [ -n "$separator" ]; then prompt=$arg; fi
+  if [ "$arg" = "--" ]; then separator=yes; fi
+done
+
+case "$prompt" in
+  *long-line*)
+    printf '%s' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","content":"'
+    head -c 2097152 /dev/zero | tr '\0' a
+    printf '%s\n' '"}]}}'
+    printf '%s\n' '{"type":"result","result":"long-reply","session_id":"fixture-session"}'
+    ;;
   *process-tree*)
     sleep 60 &
     child_pid=$!

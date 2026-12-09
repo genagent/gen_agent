@@ -102,7 +102,8 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
     assert "--output-format" in fresh_args
     assert "stream-json" in fresh_args
     assert "--include-partial-messages" in fresh_args
-    assert ["--", "first prompt"] == Enum.take(fresh_args, -2)
+    refute "first prompt" in fresh_args
+    assert stdin(context.directory, :fresh) == "first prompt"
     refute "--resume" in fresh_args
     assert "fixture-model" in fresh_args
     assert "fixture system" in fresh_args
@@ -121,7 +122,8 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
     assert {:ok, second} = GenAgent.ask(name, "follow-up prompt")
     assert second.session_id == "fixture-session"
     resume_args = args(context.directory, :resume)
-    assert ["--", "follow-up prompt"] == Enum.take(resume_args, -2)
+    refute "follow-up prompt" in resume_args
+    assert stdin(context.directory, :resume) == "follow-up prompt"
 
     assert Enum.chunk_every(resume_args, 2, 1, :discard)
            |> Enum.member?(["--resume", "fixture-session"])
@@ -141,7 +143,7 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
     assert {:ok, response} = GenAgent.ask(name, "first prompt")
     assert response.text == "fixture-reply"
     assert response.session_id == "fixture-session"
-    assert ["--", "first prompt"] == Enum.take(args(spaced_dir, :fresh), -2)
+    assert stdin(spaced_dir, :fresh) == "first prompt"
   end
 
   test "typed CLI failure and truncated stream reach GenAgent as errors", context do
@@ -253,11 +255,80 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
     end
   end
 
+  test "a tool result line over the wrapper's 1 MiB default completes the turn", context do
+    name = start_agent(context)
+
+    assert {:ok, response} = GenAgent.ask(name, "long-line")
+    assert response.text == "long-reply"
+  end
+
+  test "max_line_bytes bounds a line", context do
+    name = start_agent(context, max_line_bytes: 1_048_576)
+
+    assert {:error, reason} = GenAgent.ask(name, "long-line")
+    assert GenAgent.ClaudeErrors.raw(reason) == "line_limit"
+  end
+
+  test "per-agent runner options keep the adapter's line bound", context do
+    name =
+      start_agent(context,
+        runner: ClaudeWrapper.Runner.Forcola,
+        runner_options: [kill_grace_ms: 100],
+        # Retain the 2 MiB event so a dropped line would show.
+        max_event_bytes_per_turn: 8 * 1_048_576
+      )
+
+    assert {:ok, response} = GenAgent.ask(name, "long-line")
+    assert response.text == "long-reply"
+    assert Enum.any?(response.events, &(&1.kind == :tool_result))
+  end
+
+  test "a line dropped on the runner options path fails the turn", context do
+    name =
+      start_agent(context,
+        runner: ClaudeWrapper.Runner.Forcola,
+        runner_options: [kill_grace_ms: 100],
+        max_line_bytes: 1_048_576
+      )
+
+    assert {:error, reason} = GenAgent.ask(name, "long-line")
+    assert GenAgent.ClaudeErrors.raw(reason) == "lines_dropped"
+  end
+
+  test "the stdin prompt keeps its trailing newline", context do
+    name = start_agent(context)
+
+    assert {:ok, _} = GenAgent.ask(name, "first prompt\n")
+    assert stdin(context.directory, :fresh) == "first prompt\n"
+  end
+
+  test "prompt_input: :argv sends the prompt after the separator", context do
+    name = start_agent(context, prompt_input: :argv)
+
+    assert {:error, reason} = GenAgent.ask(name, "fail")
+    assert %{subtype: "error_max_turns"} = GenAgent.ClaudeErrors.raw(reason)
+    assert ["--", "fail"] == Enum.take(args(context.directory, :fresh), -2)
+    assert stdin(context.directory, :fresh) == ""
+  end
+
+  test "map env with atom names, nil options and extra args reach the CLI", context do
+    name =
+      start_agent(context,
+        env: %{GEN_AGENT_FIXTURE: "mapped"},
+        allowed_tools: nil,
+        json_schema: nil,
+        release_env: nil,
+        extra_args: ["--fixture-flag"]
+      )
+
+    assert {:ok, _} = GenAgent.ask(name, "first prompt")
+    assert File.read!(Path.join(context.directory, "fresh.env")) == "mapped\n"
+    assert "--fixture-flag" in args(context.directory, :fresh)
+  end
+
   for action <- [:interrupt, :watchdog, :stop] do
     @tag action: action
     test "#{action} exits the fixture and child with the Forcola runner", context do
-      Application.put_env(:claude_wrapper, :runner, ClaudeWrapper.Runner.Forcola)
-      assert ClaudeWrapper.Runner.impl() == ClaudeWrapper.Runner.Forcola
       pid_file = Path.join(context.directory, "process.pids")
 
       on_exit(fn ->
@@ -269,7 +340,9 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
       end)
 
       watchdog_ms = if context.action == :watchdog, do: 2_000, else: 10_000
-      name = start_agent(context, watchdog_ms: watchdog_ms)
+      # Selected per agent; the application env still names the Port runner.
+      runner = ClaudeWrapper.Runner.Forcola
+      name = start_agent(context, watchdog_ms: watchdog_ms, runner: runner)
       assert {:ok, ref} = GenAgent.tell(name, "process-tree")
       assert_receive {:stream_event, :text, task_pid}, 1_000
       task_monitor = Process.monitor(task_pid)
@@ -318,6 +391,8 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
         assert_os_exited(alive, deadline)
     end
   end
+
+  defp stdin(directory, mode), do: File.read!(Path.join(directory, "#{mode}.stdin"))
 
   defp args(directory, mode) do
     directory

@@ -156,6 +156,7 @@ defmodule GenAgent.Backends.ClaudeTest do
         output_format: :stream_json,
         input_format: :text,
         fork_session: true,
+        continue_session: true,
         tmux: false,
         prompt_suggestions: true,
         replay_user_messages: true,
@@ -299,7 +300,8 @@ defmodule GenAgent.Backends.ClaudeTest do
         Claude.start_session(
           stream_fn: recording_stream(ref, events),
           session_id: "first-turn-id",
-          continue_session: true
+          continue_session: true,
+          fork_session: true
         )
 
       session = Claude.update_session(session, %{session_id: "sess-42"})
