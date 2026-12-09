@@ -34,7 +34,7 @@ defmodule GenAgentClaude.MixProject do
   defp deps do
     [
       gen_agent_dep(),
-      {:claude_wrapper, "~> 0.20.0"},
+      {:claude_wrapper, "~> 0.20.0 or ~> 0.21.0 or ~> 0.22.0 or ~> 0.23.0"},
       {:forcola, "~> 0.12", only: :test},
       {:ex_doc, "~> 0.35", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},

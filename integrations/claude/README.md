@@ -32,6 +32,11 @@ def deps do
 end
 ```
 
+This adapter supports `claude_wrapper` 0.20.x through 0.23.x. If your app
+reads local session history directly, add `{:claude_wrapper, "~> 0.23.0"}`
+alongside the adapter to use the session file listing and offset fixes.
+The adapter does not index transcripts.
+
 ## Quick start
 
 ```elixir
