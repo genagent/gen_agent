@@ -107,11 +107,10 @@ when your application requires every one. The limits are GenAgent
 
 ### Resuming after an agent restart
 
-GenAgent does not call `resume_session/2`; every agent start calls
-`start_session/1` with the options returned from `init_agent/1`. To continue
-a prior conversation after the agent process restarts, save
-`response.session_id` and pass it back as `:resume` in those options, with
-the same working directory as before:
+To continue a prior conversation after the agent process restarts, save
+`response.session_id` and pass it to `GenAgent.start_agent/2` as `resume: id`.
+This requires the first `gen_agent` core release after 0.12.0. Return the same
+working directory as before in the options from `init_agent/1`.
 
 ```elixir
 defmodule MyApp.Reviewer do
@@ -119,15 +118,7 @@ defmodule MyApp.Reviewer do
 
   @impl true
   def init_agent(opts) do
-    cwd = Keyword.fetch!(opts, :cwd)
-
-    backend_opts =
-      case MyApp.SessionStore.get("reviewer") do
-        nil -> [working_dir: cwd]
-        saved_id -> [working_dir: cwd, resume: saved_id]
-      end
-
-    {:ok, backend_opts, %{}}
+    {:ok, [working_dir: Keyword.fetch!(opts, :working_dir)], %{}}
   end
 
   @impl true
@@ -136,6 +127,14 @@ defmodule MyApp.Reviewer do
     {:noreply, state}
   end
 end
+
+{:ok, _pid} =
+  GenAgent.start_agent(MyApp.Reviewer,
+    name: "reviewer",
+    backend: GenAgent.Backends.Claude,
+    working_dir: "/path/to/project",
+    resume: MyApp.SessionStore.get("reviewer")
+  )
 ```
 
 `MyApp.SessionStore` stands for whatever storage the application uses.
@@ -144,7 +143,7 @@ CLI reports a session ID, the backend uses that ID for later turns in place
 of the one you supplied. Resume needs the CLI's saved transcript for that
 session, which lives under the user's home directory, so the CLI must run as
 the same user on the same machine; if the transcript is missing, the turn
-returns an error. Keep `:cwd` the same across restarts: the backend forwards
+returns an error. Keep `:working_dir` the same across restarts. The backend forwards
 `:resume` unchanged, and the CLI's own documentation describes how it finds
 a session's transcript.
 
@@ -228,7 +227,8 @@ version.
   CLI stores session transcripts.
 
 **Session:**
-- `:resume` -- session ID to resume on the first turn. See
+- `:resume` -- Claude-specific backend option for resuming on the first turn.
+  Use the portable `GenAgent.start_agent/2` option on supported core releases. See
   [Resuming after an agent restart](#resuming-after-an-agent-restart).
 - `:session_id`, `:continue_session` -- applied to the first turn only.
 
