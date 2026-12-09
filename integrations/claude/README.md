@@ -437,7 +437,7 @@ so one turn's events mix both key types.
   size; subagent calls are not counted. `:context_window` is that model's
   `contextWindow` from the result's `modelUsage`. Compare the two to decide
   when to roll a session over with `GenAgent.reset_session/2`.
-- `:result` -- `%{text: String.t(), session_id: String.t(), model: String.t(), cost_usd: number, duration_ms: integer, num_turns: integer, is_error: false, raw: map}`.
+- `:result` -- `%{text: String.t(), session_id: String.t(), model: String.t(), cost_usd: number, duration_ms: integer, num_turns: integer, is_error: boolean, errors: [term], raw: map}` (`errors` only when completed with warnings).
   The reported init model is also available as `Response.model`, even with compact event retention.
   Fields the CLI omits are omitted, except `:is_error`. `:raw` is the string-keyed result event, so
   `structured_output` (with `:json_schema`), `stop_reason`,
@@ -458,6 +458,36 @@ so one turn's events mix both key types.
   nonempty `"error"` string, or `:unknown`. `:errors` keeps the list. The
   recorded CLI 2.1.284 max-turns failure carries only `"errors"`, so its
   `:message` is that text. Other failure subtypes have not been recorded.
+  A nonempty `"result"` is also kept as `:result` on `reason.raw`, so hosts
+  recover it without parsing the message.
+
+#### `is_error` with subtype `"success"`
+
+The CLI reports some outcomes as `subtype: "success"` with `is_error: true`.
+The translator tells them apart in this order:
+
+1. **API error** -- `terminal_reason: "api_error"`, or `api_error_type` or
+   `api_error_status` present on the result (recorded for an invalid model, 404
+   `not_found_error`, and an invalid key, 401 `authentication_error`). It is an
+   `:error` classified from the status by core's `GenAgent.Backend.Error.http/5`,
+   so `:kind` and `:retryable?` follow core's policy (the same as the HTTP
+   backends). Without a status the `api_error_type` decides (rate-limit,
+   overload and server errors are retryable). `reason.raw` also has `:api_error_type`,
+   `:api_error_status` and `:terminal_reason`. Only the result event is
+   inspected, not the preceding `is_api_error_message` assistant line.
+2. **Completed with warnings** -- `subtype: "success"`, `is_error: true`, a
+   nonempty `"result"`, a nonempty `"errors"` list in which every entry is a
+   recognized nonfatal notice (currently only `[auto_mode_unchecked]`; unknown,
+   null or mixed entries stay errors), no API error marker, and
+   `terminal_reason` `"completed"` or absent (for example Claude Code auto mode's
+   `[auto_mode_unchecked]` notice when some actions did not run). It is a
+   terminal `:result` with the answer as `:text`, `is_error: true` and
+   `errors: [...]`, so hosts can show the warning. Check `is_error`/`errors` if
+   a blocked action matters to you. The fixture
+   `test/fixtures/claude/2.1.340/auto-mode-unchecked.jsonl` is synthetic,
+   derived from the recorded `success-ok.jsonl`; this case could not be
+   reproduced on demand.
+3. **Anything else** with `is_error: true` stays an `:error`.
 - `:error` from an `"error"` event -- `%{reason: reason, data: raw}`, where
   `reason.raw` is the event's `"error"` or `"message"` field, or `:unknown`.
   When the CLI exits without a terminal result (idle deadline, non-zero

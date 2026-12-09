@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Fixes:
+
+* A completed turn that the CLI flags `is_error: true`, a nonempty `result` and an `errors` list made only of recognized nonfatal notices (currently Claude Code auto mode's `[auto_mode_unchecked]`) is now a `:result` keeping `is_error: true` and `:errors`, instead of an `:error` that held the answer in its message. See the README, "`is_error` with subtype `"success"`".
+* API failures that the CLI reports as subtype `"success"` with `is_error: true` (marked by `terminal_reason: "api_error"` or `api_error_type`/`api_error_status`) are classified from the status by core's `GenAgent.Backend.Error.http/5`, so `:kind` and `:retryable?` follow core's retry policy.
+* Every other `is_error` failure now carries a nonempty result text as `:result` on `reason.raw`.
+
 Upgrade notes:
 
 * **Breaking:** requires `claude_wrapper ~> 0.20.0`; 0.15.2 through 0.17.x are no longer supported.
