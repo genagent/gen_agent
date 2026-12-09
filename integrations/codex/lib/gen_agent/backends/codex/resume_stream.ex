@@ -8,8 +8,8 @@ defmodule GenAgent.Backends.Codex.ResumeStream do
   @stale_after_seconds 3600
   @tool_paths ~w(/bin/bash /usr/bin/head /usr/bin/grep /bin/cat /usr/bin/tee /bin/sh /bin/mkdir)
 
-  # Keep the CLI as the runner's target PID. Duplicate just the bounded prefix
-  # for classification and forward the prefix and remainder in order to stderr.
+  # Keep the CLI as the runner's target PID. BSD head can read past the prefix,
+  # so classify a copy and drain it before announcing that stderr is complete.
   @launch """
   marker=$1
   expected=$2
@@ -20,14 +20,15 @@ defmodule GenAgent.Backends.Codex.ResumeStream do
   shift 6
   exec 3>"$marker"
   exec "$@" 2> >(
-    "$head" -c 8192 | "$tee" >(
-      if "$grep" -aFix -- "$expected" >/dev/null; then
-        printf 1 >&3
+    "$tee" >(
+      if "$head" -c 8192 | "$grep" -aFix -- "$expected" >/dev/null; then
+        flag=1
       else
-        printf 0 >&3
+        flag=0
       fi
+      "$cat" >/dev/null
+      printf %s "$flag" >&3
     ) >&2
-    "$cat" >&2
   ) 3>&-
   """
 
