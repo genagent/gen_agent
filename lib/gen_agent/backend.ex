@@ -54,13 +54,13 @@ defmodule GenAgent.Backend do
   A host that takes options from someone less trusted than itself should:
 
     * reject every `internal: true` option;
-    * reject every `sensitive: true` option by default, and enable one
+    * reject every option with `sensitive: true` or `secret: true` by default, and enable one
       only deliberately, restricting its values (for example to a list of
-      approved base URLs or directories);
-    * keep values of sensitive options out of logs, listings and error
-      messages shown to others, including the value carried by an
-      `{:invalid_option, key, value}` error;
-    * treat every option of a backend without a schema as sensitive.
+      approved base URLs or directories). Operators may see sensitive values
+      unless they are also secret;
+    * keep `secret: true` values out of logs, listings and error messages;
+    * treat every option of a backend without a schema as both sensitive and
+      secret.
 
   The flags are advice from the backend author. An unmarked option is not
   a guarantee of safety.
@@ -138,6 +138,8 @@ defmodule GenAgent.Backend do
     * `:sensitive` - `true` when the value affects endpoints, credentials,
       code that runs, files that are accessed or the agent's permissions.
       See "Trust boundary" in the module docs. Defaults to `false`.
+    * `:secret` - `true` when the value can contain credentials or tokens.
+      Set `:sensitive` to `true` for every secret option. Defaults to `false`.
   """
   @type option_spec :: %{
           required(:type) => option_type() | [option_type()],
@@ -145,7 +147,8 @@ defmodule GenAgent.Backend do
           required(:doc) => String.t(),
           required(:internal) => boolean(),
           optional(:nullable) => boolean(),
-          optional(:sensitive) => boolean()
+          optional(:sensitive) => boolean(),
+          optional(:secret) => boolean()
         }
 
   @typedoc "Option descriptions keyed by option name."
@@ -299,8 +302,13 @@ defmodule GenAgent.Backend do
     * `:unknown` - `backend` has neither callback, so nothing was checked.
     * `{:error, {:invalid_options, opts}}` - `opts` is not a keyword list.
     * `{:error, reason}` - the first problem found. The schema check
-      returns `{:unknown_option, key}` or `{:invalid_option, key, value}`;
-      `c:check_options/1` may return other reasons.
+      returns `{:unknown_option, key}` or `{:invalid_option, key, value}`,
+      and `c:check_options/1` may return other reasons.
+
+  For options marked `secret: true` in the schema, replaces values in
+  `{:invalid_option, key, value}` and secret entries in
+  `{:invalid_options, opts}` lists with `:invalid`, including in errors
+  returned by `c:check_options/1`.
 
   The schema check accepts `nil` only for `nullable: true` options, and
   does not express ranges, string formats, conflicts between options or
@@ -315,10 +323,14 @@ defmodule GenAgent.Backend do
   def validate_options(backend, opts) when is_atom(backend) do
     cond do
       Code.ensure_loaded?(backend) and function_exported?(backend, :check_options, 1) ->
-        with_keyword(opts, &backend.check_options/1)
+        opts
+        |> with_keyword(&backend.check_options/1)
+        |> redact_backend_error(backend)
 
       schema = options_schema(backend) ->
-        with_keyword(opts, &check_schema(schema, &1))
+        opts
+        |> with_keyword(&check_schema(schema, &1))
+        |> redact_option_error(schema)
 
       true ->
         :unknown
@@ -342,6 +354,40 @@ defmodule GenAgent.Backend do
         if not valid_option?(spec, value), do: {:error, {:invalid_option, key, value}}
     end
   end
+
+  defp redact_backend_error({:error, {:invalid_option, _key, _value}} = error, backend),
+    do: redact_option_error(error, options_schema(backend))
+
+  defp redact_backend_error({:error, {:invalid_options, opts}} = error, backend)
+       when is_list(opts),
+       do: redact_option_error(error, options_schema(backend))
+
+  defp redact_backend_error(result, _backend), do: result
+
+  defp redact_option_error(result, nil), do: result
+
+  defp redact_option_error({:error, {:invalid_option, key, value}}, schema),
+    do: {:error, {:invalid_option, key, redact_value(schema, key, value)}}
+
+  defp redact_option_error({:error, {:invalid_options, opts}}, schema),
+    do: {:error, {:invalid_options, redact_entries(opts, schema)}}
+
+  defp redact_option_error(result, _schema), do: result
+
+  defp redact_entries([{key, value} | rest], schema),
+    do: [{key, redact_value(schema, key, value)} | redact_entries(rest, schema)]
+
+  defp redact_entries([entry | rest], schema), do: [entry | redact_entries(rest, schema)]
+  defp redact_entries(tail, _schema), do: tail
+
+  defp redact_value(schema, key, value) when is_atom(key) do
+    case Keyword.get(schema, key) do
+      %{secret: true} -> :invalid
+      _ -> value
+    end
+  end
+
+  defp redact_value(_schema, _key, value), do: value
 
   defp valid_option?(spec, nil), do: Map.get(spec, :nullable, false)
 
