@@ -9,6 +9,20 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
     %StreamEvent{type: type, data: data, raw: ""}
   end
 
+  defp error_struct?, do: Code.ensure_loaded?(GenAgent.Backend.Error)
+
+  defp recording(name) do
+    "../../../fixtures/claude/2.1.340/#{name}.jsonl"
+    |> Path.expand(__DIR__)
+    |> File.stream!()
+    |> Enum.map(fn line ->
+      assert {:ok, event} = StreamEvent.parse(line)
+      event
+    end)
+    |> EventTranslator.translate_stream()
+    |> Enum.to_list()
+  end
+
   describe "translate/1 -- system events" do
     test "are filtered out" do
       assert EventTranslator.translate(stream_event("system", %{"info" => "init"})) == []
@@ -461,6 +475,109 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
                EventTranslator.translate(stream_event("result", %{"is_error" => true}))
 
       assert GenAgent.ClaudeErrors.raw(reason).message == :unknown
+    end
+
+    # auto-mode-unchecked.jsonl is synthetic: derived from the recorded
+    # success-ok.jsonl with the result shape reported in issue #600.
+    test "completed turn flagged is_error with warnings is a result" do
+      events = recording("auto-mode-unchecked")
+      assert %Event{kind: :result, data: data} = List.last(events)
+      assert data.text == "Review complete: no issues found."
+      assert data.is_error == true
+      assert [warning] = data.errors
+      assert warning =~ "[auto_mode_unchecked]"
+      assert data.raw["errors"] == data.errors
+      refute Enum.any?(events, &(&1.kind == :error))
+    end
+
+    test "recorded api failures are classified errors" do
+      assert %Event{kind: :error, data: %{reason: reason}} =
+               "api-error-model" |> recording() |> List.last()
+
+      assert reason.message =~ "issue with the selected model"
+      raw = GenAgent.ClaudeErrors.raw(reason)
+      assert raw.api_error_type == "not_found_error"
+      assert raw.api_error_status == 404
+      assert raw.terminal_reason == "api_error"
+      assert raw.result == reason.message
+
+      if error_struct?() do
+        assert reason.kind == :invalid_request
+        assert reason.status == 404
+        refute reason.retryable?
+      end
+
+      assert %Event{kind: :error, data: %{reason: reason}} =
+               "api-error-auth" |> recording() |> List.last()
+
+      assert GenAgent.ClaudeErrors.raw(reason).api_error_type == "authentication_error"
+
+      if error_struct?() do
+        assert reason.kind == :authentication
+        assert reason.status == 401
+      end
+    end
+
+    test "api error markers win over warnings, and overload is retryable" do
+      data = %{
+        "subtype" => "success",
+        "is_error" => true,
+        "result" => "answer",
+        "errors" => ["warn"],
+        "api_error_status" => 529,
+        "api_error_type" => "overloaded_error"
+      }
+
+      assert [%Event{kind: :error, data: %{reason: reason}}] =
+               EventTranslator.translate(stream_event("result", data))
+
+      assert GenAgent.ClaudeErrors.raw(reason).api_error_status == 529
+
+      if error_struct?() do
+        assert reason.kind == :server_error
+        assert reason.retryable?
+      end
+
+      typed = Map.delete(data, "api_error_status")
+
+      assert [%Event{kind: :error, data: %{reason: reason}}] =
+               EventTranslator.translate(stream_event("result", typed))
+
+      assert GenAgent.ClaudeErrors.raw(reason).api_error_type == "overloaded_error"
+
+      if error_struct?() do
+        assert reason.kind == :server_error
+        assert reason.retryable?
+      end
+
+      by_reason = %{"is_error" => true, "terminal_reason" => "api_error", "result" => "x"}
+
+      assert [%Event{kind: :error}] =
+               EventTranslator.translate(stream_event("result", by_reason))
+    end
+
+    test "other is_error results stay errors and keep the result text" do
+      base = %{"subtype" => "success", "is_error" => true, "result" => "answer"}
+
+      for extra <- [
+            %{},
+            %{"errors" => []},
+            %{"errors" => ["Connection terminated"]},
+            %{"errors" => [nil]},
+            %{"errors" => ["Auto mode ... [auto_mode_unchecked]", "Connection terminated"]},
+            %{"errors" => ["Auto mode ... [auto_mode_unchecked]", nil]},
+            %{"errors" => ["warn"], "terminal_reason" => "max_turns"},
+            %{"errors" => ["warn"], "result" => ""},
+            %{"errors" => ["warn"], "subtype" => "error_during_execution"}
+          ] do
+        assert [%Event{kind: :error, data: %{reason: reason}}] =
+                 EventTranslator.translate(stream_event("result", Map.merge(base, extra)))
+
+        expected = Map.get(extra, "result", "answer")
+
+        assert Map.get(GenAgent.ClaudeErrors.raw(reason), :result) ==
+                 if(expected == "", do: nil, else: expected)
+      end
     end
 
     test "falls back to cost_usd when total_cost_usd is absent" do

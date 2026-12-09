@@ -50,6 +50,19 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       the turn's emitted assistant text. Failure `:message` is the non-empty
       `result`, else joined `errors`, else `error`; `:errors` and `:num_turns`
       are kept on the reason.
+      API failures are marked by `terminal_reason: "api_error"` or
+      `api_error_type`/`api_error_status` (the CLI still reports them as
+      subtype `"success"` with `is_error: true`); they are an `:error` classified
+      from the status (401/403 `:authentication`, 400/404 `:invalid_request`,
+      429 `:rate_limited`, 5xx `:server_error`; the last two retryable), with
+      `:api_error_type`, `:api_error_status` and `:terminal_reason` in `:raw`.
+      A result with subtype `"success"`, `is_error: true`, a non-empty `result`,
+      `errors` list whose every entry is a recognized nonfatal notice
+      (`[auto_mode_unchecked]`), no API error marker and `terminal_reason`
+      `"completed"` (or absent) is a completed turn with warnings: it is a
+      `:result` that keeps `is_error: true` and `:errors`. Any other
+      `is_error` result is an `:error` whose `:raw` carries the non-empty
+      `result` text under `:result`.
     * `"error"` -- emits a terminal `:error` event with `:reason` extracted
       from `data["error"]` or `data["message"]`.
     * Unknown types -- filtered out.
@@ -135,9 +148,12 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       end
 
     terminal =
-      if failed_result?(data),
-        do: error_result_event(data, usage, cost),
-        else: success_result_event(data, cost)
+      cond do
+        api_error?(data) -> api_error_event(data, usage, cost)
+        completed_with_warnings?(data) -> success_result_event(data, cost)
+        failed_result?(data) -> error_result_event(data, usage, cost)
+        true -> success_result_event(data, cost)
+      end
 
     usage_event ++ [terminal]
   end
@@ -150,6 +166,7 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       duration_ms: data["duration_ms"],
       num_turns: data["num_turns"],
       is_error: data["is_error"] || false,
+      errors: if(data["is_error"] == true, do: nonempty_list(data["errors"])),
       raw: data
     }
 
@@ -162,6 +179,7 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       subtype: data["subtype"],
       message: error_message(data),
       errors: nonempty_list(data["errors"]),
+      result: nonempty_string(data["result"]),
       num_turns: data["num_turns"],
       session_id: data["session_id"],
       cost_usd: cost,
@@ -170,6 +188,83 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
 
     Event.new(:error, %{reason: backend_error(drop_nil_values(reason)), data: data})
   end
+
+  defp api_error_event(data, usage, cost) do
+    status = if is_integer(data["api_error_status"]), do: data["api_error_status"]
+
+    reason =
+      drop_nil_values(%{
+        provider: :claude,
+        subtype: data["subtype"],
+        message: error_message(data),
+        api_error_type: nonempty_string(data["api_error_type"]),
+        api_error_status: status,
+        terminal_reason: nonempty_string(data["terminal_reason"]),
+        errors: nonempty_list(data["errors"]),
+        result: nonempty_string(data["result"]),
+        num_turns: data["num_turns"],
+        session_id: data["session_id"],
+        cost_usd: cost,
+        usage: usage
+      })
+
+    Event.new(:error, %{reason: api_backend_error(reason, status), data: data})
+  end
+
+  defp api_backend_error(reason, status) do
+    cond do
+      not Code.ensure_loaded?(Error) ->
+        reason
+
+      is_integer(status) ->
+        Error.http(:claude, status, reason.message, %{}, reason)
+
+      true ->
+        kind = api_kind(reason[:api_error_type])
+
+        Error.new(:claude, kind, reason,
+          message: reason.message,
+          retryable?: kind in [:rate_limited, :server_error]
+        )
+    end
+  end
+
+  defp api_kind("authentication_error"), do: :authentication
+  defp api_kind("permission_error"), do: :authentication
+  defp api_kind("rate_limit_error"), do: :rate_limited
+  defp api_kind("overloaded_error"), do: :server_error
+  defp api_kind("api_error"), do: :server_error
+  defp api_kind("not_found_error"), do: :invalid_request
+  defp api_kind("invalid_request_error"), do: :invalid_request
+  defp api_kind(_), do: :provider_error
+
+  # The CLI reports API failures (invalid model, bad key, overload) as
+  # subtype "success" + is_error true, but marks them explicitly.
+  defp api_error?(data) do
+    data["terminal_reason"] == "api_error" or
+      nonempty_string(data["api_error_type"]) != nil or
+      not is_nil(data["api_error_status"])
+  end
+
+  # A turn that finished and produced an answer, but the CLI flagged it (for
+  # example blocked actions in auto mode).
+  defp completed_with_warnings?(data) do
+    data["subtype"] == "success" and data["is_error"] == true and
+      nonempty_string(data["result"]) != nil and nonfatal_errors?(data["errors"]) and
+      data["terminal_reason"] in [nil, "completed"]
+  end
+
+  # Notices that mean the turn completed but some actions did not run. Every
+  # entry must match; unknown, null or mixed entries keep the result an error.
+  @nonfatal_notices ["[auto_mode_unchecked]"]
+
+  defp nonfatal_errors?([_ | _] = errors), do: Enum.all?(errors, &nonfatal_notice?/1)
+  defp nonfatal_errors?(_), do: false
+
+  defp nonfatal_notice?(error) when is_binary(error),
+    do: Enum.any?(@nonfatal_notices, &String.contains?(error, &1))
+
+  defp nonfatal_notice?(_), do: false
 
   defp backend_error(reason) do
     if Code.ensure_loaded?(Error),
