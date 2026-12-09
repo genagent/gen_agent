@@ -33,6 +33,13 @@ Changes:
 * Fix `nil` list options, map `:env` and atom variable names raising on every turn.
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.7.1](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.7.0...gen_agent_claude-v0.7.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **claude:** allow claude_wrapper through 0.23.x for history readers ([46b5413](https://github.com/genagent/gen_agent/commit/46b5413dae972c0c7abd99db4dc862f3919531dc))
+
 ## [0.7.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.6.0...gen_agent_claude-v0.7.0) (2026-12-09)
 
 
