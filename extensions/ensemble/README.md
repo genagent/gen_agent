@@ -56,8 +56,8 @@ Add a backend from its own installation guide when using Ensemble:
 [Anthropic](https://github.com/genagent/gen_agent/tree/main/integrations/anthropic),
 or [OpenAI](https://github.com/genagent/gen_agent/tree/main/integrations/openai).
 
-Ensemble requires GenAgent core `>= 0.11.0 and < 0.14.0`
-(`~> 0.11.0 or ~> 0.12.0 or ~> 0.13.0`). Forward operations use
+Ensemble requires GenAgent core `>= 0.11.0 and < 0.15.0`
+(`~> 0.11.0 or ~> 0.12.0 or ~> 0.13.0 or ~> 0.14.0`). Forward operations use
 `GenAgent.Client.notify/2`, introduced in core 0.10.0, and
 `member_sessions: :per_run` uses `GenAgent.Client.reset_session/2`,
 introduced in core 0.11.0; earlier cores are incompatible with this code.
