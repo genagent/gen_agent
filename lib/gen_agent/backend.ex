@@ -12,8 +12,16 @@ defmodule GenAgent.Backend do
   The state machine owns backend lifecycle. It calls `start_session/1`
   once when the agent boots, `prompt/2` (or optional `prompt/3`) on each turn, and
   `terminate_session/1` from its termination callback. These three callbacks
-  are required; `prompt/3`, `checkpoint_session/2`, `update_session/2`, and
-  `resume_session/2`, and `reset_session/1` are optional.
+  are required; `prompt/3`, `checkpoint_session/2`, `update_session/2`,
+  `resume_session/2`, `reset_session/1`, and `options_schema/0` are optional.
+
+  ## Describing options
+
+  A backend may implement `c:options_schema/0` to describe the options
+  its `start_session/1` accepts as data. A host can then list them,
+  convert external input such as JSON strings to the right values, hide
+  the ones it manages itself, and check them with `validate_options/2`
+  without starting a session.
 
   ## Session values
 
@@ -57,6 +65,31 @@ defmodule GenAgent.Backend do
 
   @typedoc "Opaque session term owned by the backend."
   @type session :: term()
+
+  @typedoc "A kind of value an option takes. `:number` is an integer or a float."
+  @type option_type ::
+          :string | :integer | :number | :boolean | :atom | :list | :map | :any
+
+  @typedoc """
+  Description of one option.
+
+    * `:type` - an `t:option_type/0`, or a list of them when the option
+      takes more than one kind of value.
+    * `:values` - the allowed atoms when `:type` is or includes `:atom`,
+      or `nil` when any atom is allowed or the type has no atoms.
+    * `:doc` - a human-readable description.
+    * `:internal` - `true` when the option is managed by core, the host or
+      the backend and must not be offered to users.
+  """
+  @type option_spec :: %{
+          type: option_type() | [option_type()],
+          values: [atom()] | nil,
+          doc: String.t(),
+          internal: boolean()
+        }
+
+  @typedoc "Option descriptions keyed by option name."
+  @type options_schema :: [{atom(), option_spec()}]
 
   @doc """
   Start a new session with the backend.
@@ -148,11 +181,102 @@ defmodule GenAgent.Backend do
   """
   @callback terminate_session(session()) :: :ok
 
+  @doc """
+  Describe the options `start_session/1` accepts.
+
+  List every accepted key, including aliases and the ones marked
+  `internal: true`. The result must not depend on a session, and
+  computing it must have no side effects.
+
+  Optional. See `options_schema/1` and `validate_options/2`.
+  """
+  @callback options_schema() :: options_schema()
+
   @optional_callbacks [
+    options_schema: 0,
     prompt: 3,
     checkpoint_session: 2,
     resume_session: 2,
     update_session: 2,
     reset_session: 1
   ]
+
+  @doc """
+  Return the options schema of `backend`, or `nil` if it has none.
+
+  `nil` is also returned for a module that cannot be loaded.
+  """
+  @spec options_schema(module()) :: options_schema() | nil
+  def options_schema(backend) when is_atom(backend) do
+    if Code.ensure_loaded?(backend) and function_exported?(backend, :options_schema, 0),
+      do: backend.options_schema()
+  end
+
+  @doc """
+  Check `opts` against the schema of `backend` without starting anything.
+
+  Returns:
+
+    * `:ok` - every key is in the schema and every value has a listed
+      type and, for atoms, an allowed value.
+    * `:unknown` - `backend` has no schema, so nothing was checked.
+    * `{:error, {:invalid_options, opts}}` - `opts` is not a keyword list.
+    * `{:error, {:unknown_option, key}}` - `key` is not in the schema.
+    * `{:error, {:invalid_option, key, value}}` - wrong type or atom.
+
+  The first problem found is returned. A `nil` value means "not set" and
+  is accepted for any listed key. Some backends reject an explicit `nil`
+  in `start_session/1`, so drop unset keys before starting a session.
+  Internal options are checked like any other; rejecting them from user
+  input is up to the host, using the `:internal` flag.
+
+  `:ok` does not guarantee that `start_session/1` succeeds. The schema
+  does not express ranges, list contents, string formats, conflicts
+  between options or required credentials.
+  """
+  @spec validate_options(module(), keyword()) ::
+          :ok
+          | :unknown
+          | {:error,
+             {:invalid_options, term()}
+             | {:unknown_option, atom()}
+             | {:invalid_option, atom(), term()}}
+  def validate_options(backend, opts) when is_atom(backend) do
+    case options_schema(backend) do
+      nil -> :unknown
+      schema -> check_options(schema, opts)
+    end
+  end
+
+  defp check_options(schema, opts) do
+    if Keyword.keyword?(opts),
+      do: Enum.find_value(opts, :ok, &option_error(schema, &1)),
+      else: {:error, {:invalid_options, opts}}
+  end
+
+  defp option_error(schema, {key, value}) do
+    case Keyword.fetch(schema, key) do
+      :error ->
+        {:error, {:unknown_option, key}}
+
+      {:ok, spec} ->
+        if not valid_option?(spec, value), do: {:error, {:invalid_option, key, value}}
+    end
+  end
+
+  defp valid_option?(_spec, nil), do: true
+
+  defp valid_option?(%{type: type, values: values}, value) do
+    type |> List.wrap() |> Enum.any?(&of_type?(&1, value, values))
+  end
+
+  defp of_type?(:string, value, _values), do: is_binary(value)
+  defp of_type?(:integer, value, _values), do: is_integer(value)
+  defp of_type?(:number, value, _values), do: is_number(value)
+  defp of_type?(:boolean, value, _values), do: is_boolean(value)
+  defp of_type?(:atom, value, nil), do: is_atom(value)
+  defp of_type?(:atom, value, values), do: value in values
+  defp of_type?(:list, value, _values), do: is_list(value)
+  defp of_type?(:map, value, _values), do: is_map(value)
+  defp of_type?(:any, _value, _values), do: true
 end
