@@ -15,10 +15,9 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
 
     * `:context_tokens` -- the prompt size of the turn's last top-level model
       call: its `input_tokens + cache_read_input_tokens +
-      cache_creation_input_tokens`. The terminal `usage` sums every call in
-      the turn, so it overstates the context on tool-using turns. Subagent
-      calls (with a `parent_tool_use_id`) have their own context and are not
-      counted.
+      cache_creation_input_tokens`. Turn totals prefer the terminal
+      `modelUsage` counters, which include subagent calls. Subagent calls
+      (with a `parent_tool_use_id`) have their own context.
     * `:context_window` -- `contextWindow` from the terminal `modelUsage`
       entry for that call's model, or from the only entry when there is one.
 
@@ -41,7 +40,7 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     * `"content_block_delta"` -- emits a `:text` event with the delta's text.
     * `"tool_use"` -- emits a `:tool_use` event carrying the raw data map.
     * `"tool_result"` -- emits a `:tool_result` event carrying the raw data map.
-    * `"result"` -- emits `:usage` when token counts are present, then
+    * `"result"` -- emits `:usage` when token counts or cost are present, then
       terminal `:result` on success or `:error` when `is_error` or an
       error subtype is reported. Failure reason keeps subtype, message,
       session ID, cost and usage. Claude reports cost as
@@ -428,19 +427,62 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     |> Map.new()
   end
 
-  defp extract_usage(%{"usage" => %{} = usage}) do
-    input = usage["input_tokens"]
-    output = usage["output_tokens"]
+  defp extract_usage(data) do
+    counters =
+      case model_token_totals(data["modelUsage"]) do
+        totals when map_size(totals) > 0 -> totals
+        _ -> result_token_counters(data["usage"])
+      end
 
-    case {input, output} do
-      {nil, nil} ->
-        nil
+    values =
+      counters
+      |> put_inclusive_input()
+      |> Map.put(:cost_usd, data["total_cost_usd"] || data["cost_usd"])
+      |> drop_nil_values()
 
-      _ ->
-        %{input_tokens: input, output_tokens: output}
-        |> drop_nil_values()
+    if map_size(values) == 0, do: nil, else: values
+  end
+
+  defp model_token_totals(%{} = model_usage) do
+    models = Enum.filter(Map.values(model_usage), &is_map/1)
+
+    fields = [
+      input_tokens: "inputTokens",
+      output_tokens: "outputTokens",
+      cached_input_tokens: "cacheReadInputTokens",
+      cache_write_input_tokens: "cacheCreationInputTokens",
+      reasoning_output_tokens: "thinkingTokens"
+    ]
+
+    for {field, key} <- fields,
+        counts = Enum.filter(Enum.map(models, & &1[key]), &is_integer/1),
+        counts != [],
+        field != :input_tokens or length(counts) == length(models),
+        into: %{} do
+      {field, Enum.sum(counts)}
     end
   end
 
-  defp extract_usage(_), do: nil
+  defp model_token_totals(_), do: %{}
+
+  defp result_token_counters(%{} = usage) do
+    %{
+      input_tokens: usage["input_tokens"],
+      output_tokens: usage["output_tokens"],
+      cached_input_tokens: usage["cache_read_input_tokens"],
+      cache_write_input_tokens: usage["cache_creation_input_tokens"],
+      reasoning_output_tokens: get_in(usage, ["output_tokens_details", "thinking_tokens"])
+    }
+    |> drop_nil_values()
+  end
+
+  defp result_token_counters(_), do: %{}
+
+  defp put_inclusive_input(%{input_tokens: input} = counters) when is_integer(input) do
+    cached = Map.get(counters, :cached_input_tokens, 0)
+    writes = Map.get(counters, :cache_write_input_tokens, 0)
+    %{counters | input_tokens: input + cached + writes}
+  end
+
+  defp put_inclusive_input(counters), do: Map.delete(counters, :input_tokens)
 end

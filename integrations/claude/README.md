@@ -355,8 +355,9 @@ values by `GenAgent.Backends.Claude.EventTranslator`:
 | `"error"` | terminal `:error` |
 | anything else | filtered |
 
-Token counts from `data["usage"]` are pulled out into a separate
-`:usage` event so `GenAgent.Response.usage` is populated.
+The `:usage` event and `GenAgent.Response.usage` include cache reads and
+writes in `:input_tokens`. They also expose the cache subsets, reasoning
+output tokens, and `:cost_usd` when the terminal envelope reports them.
 Failed results reach `handle_error/3` and return `{:error, reason}` from
 `ask/3` or `poll/3`. They are not retried automatically. Tool calls
 are emitted from completed assistant blocks so full input is retained;
@@ -383,9 +384,13 @@ so one turn's events mix both key types.
   `%{"type" => "tool_result", "tool_use_id" => "toolu_...", "content" => "..."}`.
   `"content"` is a string or a list of content blocks. `"is_error"` is
   present only when the CLI includes it.
-- `:usage` -- `%{input_tokens: integer, output_tokens: integer, context_tokens: integer, context_window: integer}`.
-  A count the CLI omits is omitted. Cache token counts are not included in the
-  input and output counts, which sum every model call in the turn.
+- `:usage` -- `%{input_tokens: integer, cached_input_tokens: integer, cache_write_input_tokens: integer, output_tokens: integer, reasoning_output_tokens: integer, context_tokens: integer, context_window: integer, cost_usd: number}`.
+  Turn totals sum the token counters across the result's `modelUsage` entries,
+  including subagent calls. Results without per-model counters use the
+  terminal `usage` counters. The input total includes cache reads and writes
+  and requires the uncached input count. Cache counts and reasoning tokens
+  are reported as subsets when available. A result that reports only cost
+  can emit `%{cost_usd: number}`.
   `:context_tokens` is the prompt size of the turn's last top-level model call
   (input plus cache read plus cache creation tokens), the current conversation
   size; subagent calls are not counted. `:context_window` is that model's

@@ -107,7 +107,8 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
       assert {:ok, response} = GenAgent.ask(name, "what is the answer?")
       assert response.text == "the answer is 42"
       assert response.session_id == "sess-abc"
-      assert Enum.map(response.events, & &1.kind) == [:text, :result]
+      assert response.usage == %{cost_usd: 0.001}
+      assert Enum.map(response.events, & &1.kind) == [:text, :usage, :result]
     end
 
     test "threads session_id across multiple turns via --resume" do
