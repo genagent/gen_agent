@@ -1,11 +1,23 @@
 defmodule GenAgent.Backends.CodexExecutableConformanceTest do
   use GenAgent.Test.BackendConformance, async: false, lifecycle: true
 
+  alias CodexWrapper.{Config, ExecResume, StreamError}
   alias CodexWrapper.Runner.{Forcola, Port}
   alias GenAgent.Backends.Codex
+  alias GenAgent.Backends.Codex.ResumeStream
   alias GenAgent.CodexTranscripts, as: Transcripts
 
   @moduletag capture_log: true
+  @missing_id "019a0000-0000-7000-8000-000000000000"
+
+  defmodule CustomRunner do
+    @behaviour CodexWrapper.Runner
+
+    @impl true
+    defdelegate run(binary, args, opts, timeout), to: Port
+    @impl true
+    defdelegate stream_lines(binary, args, opts, timeout), to: Port
+  end
 
   defp conformance_setup(context) do
     %{
@@ -39,9 +51,206 @@ defmodule GenAgent.Backends.CodexExecutableConformanceTest do
     File.mkdir_p!(Path.join(directory, "codex"))
     File.cp_r!(Transcripts.directory(), Path.join(directory, "codex/0.157.1"))
 
+    File.cp_r!(
+      Path.expand("../../fixtures/codex/0.174.0", __DIR__),
+      Path.join(directory, "codex/0.174.0")
+    )
+
     on_exit(fn -> File.rm_rf!(directory) end)
 
     %{binary: binary, directory: directory}
+  end
+
+  for runner <- [Port, Forcola] do
+    @tag runner: runner
+    test "a missing resume target with #{inspect(runner)} fails then starts fresh", context do
+      id = @missing_id
+
+      {reason, agent} =
+        if Code.ensure_loaded?(GenAgent.Backend.Error) do
+          name = start_agent(context, resume: id, runner: context.runner)
+          assert {:error, reason} = GenAgent.ask(name, "secret")
+          assert %{kind: :session_not_found, retryable?: false, raw: %{session_id: ^id}} = reason
+          {reason, name}
+        else
+          assert %{reason: {:session_not_found, ^id} = reason} =
+                   resume_terminal(context, "secret", context.runner)
+
+          {reason, nil}
+        end
+
+      refute inspect(reason) =~ "secret-stderr-value"
+      assert id in args(context.directory, :resume)
+      refute File.exists?(Path.join(context.directory, "fresh.args"))
+
+      if System.get_env("GEN_AGENT_HEX") != "1" do
+        assert {:ok, response} = GenAgent.ask(agent, "next prompt")
+        assert response.session_id == Transcripts.thread_id("resume-initial")
+        assert File.read!(Path.join(context.directory, "fresh.prompt")) == "next prompt"
+      end
+    end
+  end
+
+  test "resume classification requires exit 1 and no JSON events",
+       context do
+    assert %{reason: reason} = resume_terminal(context, "started", Port)
+    assert reason == Transcripts.expected_error({:exit_status, 1})
+
+    assert %{session_id: id} = resume_terminal(context, "succeeds", Port)
+    assert id == Transcripts.thread_id("resume-followup")
+  end
+
+  test "missing capture tools fall back to the wrapper", context do
+    %{resume: resume, config: config} = resume_command(context)
+
+    for tool <- ~w(/bin/bash /usr/bin/head /usr/bin/grep /bin/cat /usr/bin/tee) do
+      find_executable = fn
+        ^tool -> nil
+        path -> System.find_executable(path)
+      end
+
+      assert [%StreamError{reason: {:exit_status, 1}}] =
+               Enum.to_list(ResumeStream.stream(resume, config, @missing_id, find_executable))
+    end
+  end
+
+  test "custom runners and non-UUID selectors use the wrapper directly", context do
+    %{resume: resume, config: config} = resume_command(context)
+    skip_tools = fn path -> flunk("unexpected executable lookup: #{path}") end
+
+    assert [%StreamError{reason: {:exit_status, 1}}] =
+             Enum.to_list(
+               ResumeStream.stream(
+                 resume,
+                 %{config | runner: CustomRunner},
+                 @missing_id,
+                 skip_tools
+               )
+             )
+
+    named = ExecResume.session_id(resume, "a")
+
+    assert Enum.to_list(ResumeStream.stream(named, config, "a", skip_tools)) ==
+             Enum.to_list(ExecResume.stream(named, config))
+  end
+
+  test "missing CLI preserves the wrapper's Forcola spawn error", context do
+    %{resume: resume} = resume_command(context)
+
+    config =
+      Config.new(
+        binary: "missing-codex",
+        env: [{"PATH", context.directory}],
+        runner: Forcola
+      )
+
+    assert [%StreamError{reason: {:spawn, :executable_not_found}}] =
+             Enum.to_list(ResumeStream.stream(resume, config, @missing_id))
+  end
+
+  test "resume capture preserves the wrapper's argv, stdin, and stderr bytes", context do
+    %{resume: resume, config: config} = resume_command(context)
+    stderr = Path.join(context.directory, "stderr")
+    launcher = Path.join(context.directory, "bash-fixture")
+
+    File.write!(launcher, """
+    #!/bin/sh
+    exec /bin/bash "$@" 2>"$GEN_AGENT_STDERR_FILE"
+    """)
+
+    File.chmod!(launcher, 0o755)
+
+    find_executable = fn
+      "/bin/bash" -> launcher
+      path -> System.find_executable(path)
+    end
+
+    config = %{
+      config
+      | env: [
+          {"GEN_AGENT_STDERR_FILE", stderr},
+          {"PATH", context.directory <> ":" <> System.fetch_env!("PATH")}
+        ],
+        binary: Path.basename(context.binary)
+    }
+
+    assert [%StreamError{reason: {:exit_status, 1}}] =
+             Enum.to_list(ExecResume.stream(resume, config))
+
+    wrapper_args = args(context.directory, :resume)
+    wrapper_stdin = File.read!(Path.join(context.directory, "resume.prompt"))
+
+    assert [%StreamError{reason: {:session_not_found, @missing_id}}] =
+             Enum.to_list(ResumeStream.stream(resume, config, @missing_id, find_executable))
+
+    assert args(context.directory, :resume) == wrapper_args
+    assert File.read!(Path.join(context.directory, "resume.prompt")) == wrapper_stdin
+
+    diagnostic = File.read!(Path.join(context.directory, "codex/0.174.0/missing-resume.stderr"))
+    assert File.read!(stderr) == "secret-stderr-value\n" <> diagnostic
+
+    uppercase_id = String.upcase(@missing_id)
+    uppercase = ExecResume.session_id(resume, uppercase_id)
+
+    assert [%StreamError{reason: {:session_not_found, ^uppercase_id}}] =
+             Enum.to_list(ResumeStream.stream(uppercase, config, uppercase_id, find_executable))
+
+    noisy = ExecResume.prompt(resume, "noisy")
+
+    assert [%StreamError{reason: {:exit_status, 1}}] =
+             Enum.to_list(ResumeStream.stream(noisy, config, @missing_id, find_executable))
+
+    assert File.read!(stderr) == String.duplicate("x", 16_384) <> "\n" <> diagnostic
+  end
+
+  test "capture removes its own marker and sweeps stale markers", context do
+    root = Path.join(context.directory, "markers")
+    stale = Path.join(root, "gen-agent-codex-resume-stale")
+    recent = Path.join(root, "gen-agent-codex-resume-recent")
+    unrelated = Path.join(root, "unrelated")
+
+    for dir <- [stale, recent, unrelated] do
+      File.mkdir_p!(dir)
+      File.write!(Path.join(dir, "status"), "0")
+    end
+
+    for dir <- [stale, unrelated], do: File.touch!(dir, System.os_time(:second) - 3601)
+
+    previous = System.get_env("TMPDIR")
+    System.put_env("TMPDIR", root)
+
+    try do
+      %{resume: resume, config: config} = resume_command(context)
+
+      assert [%StreamError{reason: {:session_not_found, @missing_id}}] =
+               Enum.to_list(ResumeStream.stream(resume, config, @missing_id))
+
+      assert Enum.sort(File.ls!(root)) == [Path.basename(recent), Path.basename(unrelated)]
+    after
+      if previous, do: System.put_env("TMPDIR", previous), else: System.delete_env("TMPDIR")
+    end
+  end
+
+  defp resume_command(context) do
+    resume =
+      ExecResume.new()
+      |> ExecResume.session_id(@missing_id)
+      |> ExecResume.prompt("secret")
+      |> ExecResume.model("fixture-model")
+      |> ExecResume.config("mcp_servers.fixture.enabled=false")
+      |> ExecResume.image("/fixture/image.png")
+      |> ExecResume.skip_git_repo_check()
+
+    config = Config.new(binary: context.binary, working_dir: context.directory, runner: Port)
+    %{resume: resume, config: config}
+  end
+
+  defp resume_terminal(context, prompt, runner) do
+    assert {:ok, session} =
+             Codex.resume_session(@missing_id, binary: context.binary, runner: runner)
+
+    assert {:ok, stream, _session} = Codex.prompt(session, prompt)
+    Enum.find(stream, &(&1.kind in [:error, :result])).data
   end
 
   test "config isolation reaches both CLI calls; profile applies only to fresh", context do

@@ -19,6 +19,26 @@ if [ "$prompt" = "-" ]; then
   cat > "$fixture_dir/$mode.prompt"
   prompt=$(cat "$fixture_dir/$mode.prompt")
 fi
+if [ "$mode" = resume ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      019[aA]0000-0000-7000-8000-000000000000)
+      case "$prompt" in
+        secret) printf '%s\n' 'secret-stderr-value' >&2 ;;
+        noisy) head -c 16384 /dev/zero | tr '\000' 'x' >&2; printf '\n' >&2 ;;
+        started) printf '%s\n' '{"type":"turn.started"}' ;;
+      esac
+      cat "$fixture_dir/codex/0.174.0/missing-resume.jsonl"
+      cat "$fixture_dir/codex/0.174.0/missing-resume.stderr" >&2
+      if [ "$prompt" = succeeds ]; then
+        cat "$corpus/resume-followup.jsonl"
+        exit 0
+      fi
+      exit 1 ;;
+    esac
+  done
+fi
+
 hold=false
 case "$prompt" in
   replay:*) recording=${prompt#replay:} ;;
