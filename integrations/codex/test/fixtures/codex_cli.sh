@@ -10,9 +10,15 @@ fi
 
 printf '%s\n' "$@" > "$fixture_dir/$mode.args"
 printf '%s\n' "${GEN_AGENT_FIXTURE-unset}" > "$fixture_dir/$mode.env"
+printf '%s\n' "${RELEASE_NODE-unset}" > "$fixture_dir/$mode.release_env"
 
-# Explicit selection uses the final prompt argument: replay:<manifest scenario>.
+# Wrapper turns send the prompt on stdin. Direct fixture replays can pass argv.
+prompt=
 for prompt do :; done
+if [ "$prompt" = "-" ]; then
+  cat > "$fixture_dir/$mode.prompt"
+  prompt=$(cat "$fixture_dir/$mode.prompt")
+fi
 hold=false
 case "$prompt" in
   replay:*) recording=${prompt#replay:} ;;

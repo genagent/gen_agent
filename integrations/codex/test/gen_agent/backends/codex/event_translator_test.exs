@@ -19,6 +19,20 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
     end
   end
 
+  test "a saved notification does not hide prompt-file or launch failures" do
+    notification = event("error", %{"message" => "401 Unauthorized"})
+
+    for reason <- [{:stdin_file, {:create, 1}}, {:spawn, :executable_not_found}] do
+      assert [%Event{kind: :error, data: %{reason: actual}}] =
+               EventTranslator.translate([
+                 notification,
+                 %CodexWrapper.StreamError{reason: reason}
+               ])
+
+      assert actual == Transcripts.expected_error(reason)
+    end
+  end
+
   test "recorded CLI output falls back to requested model when JSONL omits it" do
     events = Transcripts.load("success")
     assert Enum.all?(events, &(not Map.has_key?(&1.data, "model")))

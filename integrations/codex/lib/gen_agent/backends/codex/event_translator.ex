@@ -33,12 +33,18 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
       If the stream ends before a turn outcome, emits a terminal `:error`.
     * `turn.failed` -- emits a terminal `:error` event, using the latest
       notification as a fallback when the failure has no reason.
-    * `CodexWrapper.StreamError` -- emits a terminal `:error` with the
-      typed `{:idle_timeout, ms}` or `{:timeout, ms}` reason.
+    * `CodexWrapper.StreamError` -- emits a terminal `:error` if the
+      turn is still open. On `{:exit_status, code}` or `{:signal, signal}`,
+      the latest protocol error reason takes precedence when available.
+      Other wrapper reasons are passed through, including `{:spawn, reason}`,
+      `{:stdin_file, reason}`, `{:idle_timeout, ms}`, `{:timeout, ms}`,
+      `{:line_too_long, max_bytes}`, `{:invalid_argument, index}`, and
+      `{:argument_list_too_long, details}`. Once terminal, the translator
+      ignores subsequent stream events.
     * Unknown event types -- filtered.
 
-  If a turn's event list contains no `turn.completed`, `turn.failed`, or
-  error notification, the translator emits nothing terminal. The state machine's
+  If a stream ends without a protocol outcome, error notification, or
+  wrapper failure, the translator emits nothing terminal. The state machine's
   `no_terminal_event` guard will then deliver `{:error, :no_terminal_event}`
   to the caller.
 
@@ -179,6 +185,8 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
     )
   end
 
+  defp translate_event(_event, %{terminal?: true} = state), do: {[], state}
+
   defp translate_event(
          %JsonLineEvent{event_type: "thread.started", data: %{"thread_id" => id} = data},
          state
@@ -204,6 +212,15 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
 
   defp translate_event(%JsonLineEvent{event_type: "turn.completed"} = event, state) do
     {translate_one(event, state), %{state | terminal?: true}}
+  end
+
+  defp translate_event(
+         %CodexWrapper.StreamError{reason: {kind, _}},
+         %{last_error: %{reason: reason, data: data}} = state
+       )
+       when kind in [:exit_status, :signal] and reason not in [:unknown, ""] do
+    {[Event.new(:error, %{reason: backend_error(reason), data: data})],
+     %{state | terminal?: true}}
   end
 
   defp translate_event(%CodexWrapper.StreamError{reason: reason}, state) do

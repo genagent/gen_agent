@@ -23,19 +23,8 @@ defmodule GenAgent.Backends.CodexStreamingTest do
   end
 
   setup do
-    previous_runner = Application.get_env(:codex_wrapper, :runner)
-    Application.put_env(:codex_wrapper, :runner, CaptureRunner)
     Application.put_env(:gen_agent_codex, :capture_parent, self())
-
-    on_exit(fn ->
-      if previous_runner do
-        Application.put_env(:codex_wrapper, :runner, previous_runner)
-      else
-        Application.delete_env(:codex_wrapper, :runner)
-      end
-
-      Application.delete_env(:gen_agent_codex, :capture_parent)
-    end)
+    on_exit(fn -> Application.delete_env(:gen_agent_codex, :capture_parent) end)
 
     :ok
   end
@@ -44,6 +33,7 @@ defmodule GenAgent.Backends.CodexStreamingTest do
     {:ok, session} =
       Codex.start_session(
         binary: "fixture-codex",
+        runner: CaptureRunner,
         cwd: "/fixture",
         model: "fixture-model",
         sandbox: :read_only,
@@ -61,6 +51,9 @@ defmodule GenAgent.Backends.CodexStreamingTest do
     assert {"-c", "approval_policy=\"never\""} in pairs(fresh_args)
     assert {"--sandbox", "read-only"} in pairs(fresh_args)
     assert {:cd, "/fixture"} in fresh_opts
+    assert List.last(fresh_args) == "-"
+    refute "fresh" in fresh_args
+    assert fresh_opts[:stdin] == "fresh"
 
     session = Codex.update_session(session, %{session_id: "fixture-thread"})
     {:ok, second, _} = Codex.prompt(session, "follow-up")
@@ -75,7 +68,9 @@ defmodule GenAgent.Backends.CodexStreamingTest do
     assert {"--disable", "other_feature"} in pairs(resume_args)
     assert {"--image", "/fixture/image.png"} in pairs(resume_args)
     assert {:cd, "/fixture"} in resume_opts
-    assert List.last(resume_args) == "follow-up"
+    assert List.last(resume_args) == "-"
+    refute "follow-up" in resume_args
+    assert resume_opts[:stdin] == "follow-up"
   end
 
   test "options that cannot be preserved on resume fail at startup" do
@@ -130,6 +125,7 @@ defmodule GenAgent.Backends.CodexStreamingTest do
   test "an explicit approval policy wins over a conflicting config override on resume" do
     {:ok, session} =
       Codex.resume_session("fixture-thread",
+        runner: CaptureRunner,
         approval_policy: :on_request,
         config_overrides: [~s(approval_policy="never")]
       )
