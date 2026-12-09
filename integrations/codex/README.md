@@ -39,6 +39,8 @@ end
 This adapter supports `codex_wrapper` 0.10.x through 0.12.x. If your app
 reads local session history directly, add `{:codex_wrapper, "~> 0.12.1"}`
 alongside the adapter for correct byte offsets in CRLF transcripts.
+If upgrading, allow the new adapter version in `mix.exs` and run
+`mix deps.update gen_agent_codex codex_wrapper` to update both together.
 The adapter does not index transcripts.
 
 ## Quick start
