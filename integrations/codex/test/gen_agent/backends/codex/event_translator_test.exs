@@ -383,7 +383,7 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
 
     defp completed(usage), do: [event("turn.completed", %{"usage" => usage})]
 
-    test "first turn preserves all five fields and reports the raw total" do
+    test "first turn preserves inclusive input and normalized usage subsets" do
       total = %{
         input_tokens: 626_594,
         cached_input_tokens: 567_936,
@@ -394,12 +394,13 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
 
       usage = Map.put(total, :context_tokens, 626_594)
 
+      events = EventTranslator.translate(completed(@all_fields))
+
       assert [
                %Event{kind: :usage, data: ^usage},
                %Event{kind: :result, data: %{usage_total: ^total}}
-             ] = EventTranslator.translate(completed(@all_fields))
+             ] = events
 
-      events = EventTranslator.translate(completed(@all_fields))
       assert Response.from_events(events, []).usage == usage
     end
 
@@ -420,8 +421,8 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
         "reasoning_output_tokens" => 0
       }
 
-      assert [%Event{kind: :usage, data: delta}, %Event{kind: :result, data: result}] =
-               EventTranslator.translate(completed(usage), usage_baseline: baseline)
+      events = EventTranslator.translate(completed(usage), usage_baseline: baseline)
+      assert [%Event{kind: :usage, data: delta}, %Event{kind: :result, data: result}] = events
 
       assert delta == %{
                input_tokens: 14_982,
@@ -431,6 +432,8 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
                reasoning_output_tokens: 0,
                context_tokens: 14_982
              }
+
+      assert Response.from_events(events, []).usage == delta
 
       assert result.usage_total.input_tokens == 29_938
     end
