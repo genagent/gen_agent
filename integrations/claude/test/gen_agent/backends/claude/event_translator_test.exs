@@ -18,6 +18,7 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
       init =
         stream_event("system", %{
           "subtype" => "init",
+          "session_id" => "sess-init",
           "model" => "claude-sonnet-4-5",
           "permissionMode" => "default",
           "tools" => ["Read", "Bash"],
@@ -27,10 +28,40 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
       assert [%Event{kind: :session, data: data}] = EventTranslator.translate(init)
 
       assert data == %{
+               session_id: "sess-init",
                model: "claude-sonnet-4-5",
                permission_mode: "default",
                tools: ["Read", "Bash"]
              }
+    end
+  end
+
+  describe "translate/1 -- init session ids" do
+    test "an init without a session ID still emits its metadata and omits :session_id" do
+      for init_data <- [%{}, %{"session_id" => ""}, %{"session_id" => nil}] do
+        init =
+          stream_event(
+            "system",
+            Map.merge(%{"subtype" => "init", "model" => "claude-sonnet-4-5"}, init_data)
+          )
+
+        assert [%Event{kind: :session, data: data}] = EventTranslator.translate(init)
+        assert data == %{model: "claude-sonnet-4-5"}
+      end
+    end
+
+    test "a fork reports the new ID the CLI supplies, not the source ID" do
+      init =
+        stream_event("system", %{
+          "subtype" => "init",
+          "session_id" => "forked-session",
+          "resume" => "source-session"
+        })
+
+      assert [%Event{kind: :session, data: %{session_id: "forked-session"} = data}] =
+               EventTranslator.translate(init)
+
+      refute Map.has_key?(data, :resume)
     end
   end
 

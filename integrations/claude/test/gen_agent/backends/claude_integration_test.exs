@@ -22,7 +22,7 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
     use GenAgent
 
     defmodule State do
-      defstruct responses: [], errors: [], stream_events: []
+      defstruct responses: [], errors: [], stream_events: [], observer: nil
     end
 
     @impl true
@@ -41,7 +41,7 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
           :resume
         ])
 
-      {:ok, backend_opts, %State{}}
+      {:ok, backend_opts, %State{observer: opts[:observer]}}
     end
 
     @impl true
@@ -56,6 +56,7 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
 
     @impl true
     def handle_stream_event(event, %State{} = state) do
+      if state.observer, do: send(state.observer, {:stream_event, event})
       %{state | stream_events: state.stream_events ++ [event]}
     end
   end
@@ -282,6 +283,28 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
       assert_receive {:claude_call, "turn 3", "sess-persist"}
     end
 
+    test "a resumed turn reports the ID the CLI supplies and the next turn uses it" do
+      observer = self()
+
+      stream_fn = fn prompt, opts ->
+        send(observer, {:claude_call, prompt, Keyword.get(opts, :resume)})
+
+        [
+          stream_event("system", %{"subtype" => "init", "session_id" => "forked-session"}),
+          stream_event("result", %{"result" => "ok", "session_id" => "forked-session"})
+        ]
+      end
+
+      name = start_claude_agent(stream_fn, resume: "source-session", observer: observer)
+      assert {:ok, response} = GenAgent.ask(name, "first")
+      assert_receive {:claude_call, "first", "source-session"}
+      assert_receive {:stream_event, %{kind: :session, data: %{session_id: "forked-session"}}}
+      assert response.session_id == "forked-session"
+
+      assert {:ok, _} = GenAgent.ask(name, "second")
+      assert_receive {:claude_call, "second", "forked-session"}
+    end
+
     test "resumes after a failed Claude result using its raw session ID" do
       observer = self()
 
@@ -310,6 +333,37 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
       assert {:ok, response} = GenAgent.ask(name, "next")
       assert_receive {:claude_call, "next", "failed-session"}
       assert response.text == "continued"
+    end
+
+    test "the host learns the session ID of a turn interrupted before its result" do
+      init =
+        "../../fixtures/claude/2.1.284/text.jsonl"
+        |> Path.expand(__DIR__)
+        |> File.stream!()
+        |> Enum.find_value(fn line ->
+          case StreamEvent.parse(line) do
+            {:ok, %{data: %{"subtype" => "init"}} = event} -> event
+            _ -> nil
+          end
+        end)
+
+      session_id = init.data["session_id"]
+
+      stream_fn = fn _prompt, _opts ->
+        Stream.concat(
+          [init],
+          Stream.map([:wait], fn _ ->
+            Process.sleep(30_000)
+            stream_event("result", %{"result" => "late"})
+          end)
+        )
+      end
+
+      name = start_claude_agent(stream_fn, observer: self())
+      assert {:ok, ref} = GenAgent.tell(name, "hold")
+      assert_receive {:stream_event, %{kind: :session, data: %{session_id: ^session_id}}}
+      assert {:ok, :accepted} = GenAgent.interrupt_request(name, ref)
+      assert {:error, :interrupted} = GenAgent.poll(name, ref)
     end
 
     test "an interrupted Claude stream retains its session ID and last successful baseline" do

@@ -29,8 +29,8 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
 
   ## Translation rules
 
-    * `"system"` init -- emits `:session` with model, permission mode, and tools.
-      Other system subtypes are filtered out.
+    * `"system"` init -- emits `:session` with session ID, model, permission
+      mode, and tools, so the ID is known before the turn ends. Other system subtypes are filtered out.
     * `"assistant"` -- ordered text and tool-use content blocks become
       `:text` and `:tool_use` events. Adjacent text blocks are joined.
     * `"user"` -- tool-result content blocks become `:tool_result` events.
@@ -67,6 +67,7 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
   def translate(%StreamEvent{type: "system", data: %{"subtype" => "init"} = data}) do
     session =
       %{
+        session_id: nonempty_string(data["session_id"]),
         model: nonempty_string(data["model"]),
         permission_mode: data["permissionMode"],
         tools: data["tools"]
