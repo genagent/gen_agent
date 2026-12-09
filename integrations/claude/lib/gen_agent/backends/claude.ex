@@ -157,7 +157,7 @@ defmodule GenAgent.Backends.Claude do
     stream =
       session.stream_fn.(prompt, call_opts)
       |> Stream.each(&checkpoint_raw(&1, checkpoint))
-      |> EventTranslator.translate_stream(usage_baseline: baseline)
+      |> EventTranslator.translate_stream(usage_baseline: baseline, resume_id: call_opts[:resume])
       |> hold_result(runner_options(call_opts) not in [nil, []])
 
     {:ok, stream, session}

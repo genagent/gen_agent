@@ -3,8 +3,11 @@ set -eu
 
 fixture_dir=$(cd "$(dirname "$0")" && pwd)
 mode=fresh
+resume_id=
+previous=
 for arg in "$@"; do
-  if [ "$arg" = "--resume" ]; then mode=resume; fi
+  if [ "$previous" = "--resume" ]; then mode=resume; resume_id=$arg; fi
+  previous=$arg
 done
 printf '%s\n' "$@" > "$fixture_dir/$mode.args"
 pwd > "$fixture_dir/$mode.cwd"
@@ -27,6 +30,11 @@ for arg in "$@"; do
   if [ -n "$separator" ]; then prompt=$arg; fi
   if [ "$arg" = "--" ]; then separator=yes; fi
 done
+
+if [ "$resume_id" = "0b5e6b3c-1111-4222-8333-444455556666" ]; then
+  cat "$fixture_dir/missing-resume.jsonl"
+  exit 1
+fi
 
 case "$prompt" in
   *long-line*)
@@ -60,6 +68,6 @@ case "$prompt" in
     printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fixture-"}}}'
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"fixture-reply"},{"type":"tool_use","id":"call-1","name":"mcp__fixture__read","input":{"path":"README.md"}}]}}'
     printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","content":"contents","is_error":false}]}}'
-    printf '%s\n' '{"type":"result","result":"fixture-reply","session_id":"fixture-session","total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2}}'
+    printf '{"type":"result","result":"fixture-reply","session_id":"%s","total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2}}\n' "${GEN_AGENT_FRESH_SESSION_ID-fixture-session}"
     ;;
 esac

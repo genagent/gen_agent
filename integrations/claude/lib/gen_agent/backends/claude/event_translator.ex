@@ -272,12 +272,43 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       else: reason
   end
 
+  defp translate_turn(
+         %StreamEvent{
+           type: "result",
+           data: %{
+             "subtype" => "error_during_execution",
+             "is_error" => true,
+             "errors" => errors
+           }
+         } = raw,
+         %{initialized?: false, resume_id: id} = state
+       )
+       when is_binary(id) and id != "" and is_list(errors) do
+    if is_nil(raw.data["result"]) and ("No conversation found with session ID: " <> id) in errors do
+      reason =
+        if Code.ensure_loaded?(Error),
+          do: Error.new(:claude, :session_not_found, %{session_id: id}),
+          else: {:session_not_found, id}
+
+      [Event.new(:error, %{reason: reason})]
+    else
+      translate_with_model(raw, state.model, state.usage_baseline)
+    end
+  end
+
+  defp translate_turn(raw, state),
+    do: translate_with_model(raw, state.model, state.usage_baseline)
+
+  defp init_event?(%StreamEvent{type: "system", data: %{"subtype" => "init"}}), do: true
+  defp init_event?(_), do: false
+
   @doc """
   Translate an enumerable of `StreamEvent` values into an enumerable of
   `GenAgent.Event` values, flattening empty translations.
 
   Pass `:usage_baseline` from the previous result, or `nil` when resuming
-  without one. By default the stream is treated as a fresh turn.
+  without one. Pass `:resume_id` for an explicit resume target. By default
+  the stream is treated as a fresh turn.
   """
   @spec translate_stream(Enumerable.t(), keyword()) :: Enumerable.t()
   def translate_stream(stream, opts \\ []) do
@@ -287,6 +318,8 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       partial_text_by_parent: %{},
       seen_calls: MapSet.new(),
       model: nil,
+      initialized?: false,
+      resume_id: Keyword.get(opts, :resume_id),
       last_call: nil,
       usage_baseline: baseline
     }
@@ -295,8 +328,8 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       model = model_for(raw, state.model)
       last_call = last_call_for(raw, state.last_call)
 
-      events =
-        raw |> translate_with_model(model, state.usage_baseline) |> put_context(raw, last_call)
+      state = %{state | model: model, initialized?: state.initialized? or init_event?(raw)}
+      events = raw |> translate_turn(state) |> put_context(raw, last_call)
 
       parent = parent_tool_use_id(raw.data)
       partial_text = Map.get(state.partial_text_by_parent, parent, "")
@@ -324,11 +357,11 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
 
       {events,
        %{
-         partial_text_by_parent: partial_text_by_parent,
-         seen_calls: seen_calls,
-         model: model,
-         last_call: last_call,
-         usage_baseline: next_baseline(raw, state.usage_baseline)
+         state
+         | partial_text_by_parent: partial_text_by_parent,
+           seen_calls: seen_calls,
+           last_call: last_call,
+           usage_baseline: next_baseline(raw, state.usage_baseline)
        }}
     end)
   end
