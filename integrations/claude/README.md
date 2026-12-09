@@ -147,6 +147,19 @@ returns an error. Keep `:working_dir` the same across restarts. The backend forw
 `:resume` unchanged, and the CLI's own documentation describes how it finds
 a session's transcript.
 
+### Missing resume sessions
+
+Claude Code reports a deleted or unknown resume target before session
+initialization.
+The error has kind `:session_not_found`, is non-retryable, and carries the
+missing ID in `raw.session_id`. On cores without `GenAgent.Backend.Error`,
+the reason is `{:session_not_found, session_id}`.
+
+The prompt did not reach the model. Clear the ID in host storage and start
+fresh. Core versions with missing-session recovery reset the agent's
+backend session so its next turn starts fresh. The host decides whether
+to submit the failed prompt again.
+
 ## Backend options
 
 `start_session/1` accepts `ClaudeWrapper.stream/2` options with one exception:

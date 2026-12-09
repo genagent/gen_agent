@@ -73,6 +73,58 @@ defmodule GenAgent.Backends.ClaudeExecutableConformanceTest do
     name
   end
 
+  test "a missing resume target fails the turn and the next turn starts fresh", context do
+    id = "0b5e6b3c-1111-4222-8333-444455556666"
+
+    File.cp!(
+      Path.expand("../../fixtures/claude/2.1.340/missing-resume.jsonl", __DIR__),
+      Path.join(context.directory, "missing-resume.jsonl")
+    )
+
+    name = start_agent(context, resume: id)
+
+    assert {:error, reason} = GenAgent.ask(name, "failed prompt")
+
+    if Code.ensure_loaded?(GenAgent.Backend.Error) do
+      assert %{kind: :session_not_found, retryable?: false, raw: %{session_id: ^id}} = reason
+    else
+      assert reason == {:session_not_found, id}
+    end
+
+    assert flag_value(args(context.directory, :resume), "--resume") == id
+    refute File.exists?(Path.join(context.directory, "fresh.args"))
+
+    if System.get_env("GEN_AGENT_HEX") != "1" do
+      assert {:ok, %{session_id: "fixture-session"}} = GenAgent.ask(name, "next prompt")
+      assert stdin(context.directory, :fresh) == "next prompt"
+    end
+  end
+
+  test "a later turn detects a missing session learned from a successful turn", context do
+    id = "0b5e6b3c-1111-4222-8333-444455556666"
+
+    File.cp!(
+      Path.expand("../../fixtures/claude/2.1.340/missing-resume.jsonl", __DIR__),
+      Path.join(context.directory, "missing-resume.jsonl")
+    )
+
+    name = start_agent(context, env: [{"GEN_AGENT_FRESH_SESSION_ID", id}])
+    assert {:ok, %{session_id: ^id}} = GenAgent.ask(name, "first prompt")
+    assert {:error, reason} = GenAgent.ask(name, "follow-up prompt")
+    assert flag_value(args(context.directory, :resume), "--resume") == id
+
+    if Code.ensure_loaded?(GenAgent.Backend.Error) do
+      assert %{kind: :session_not_found, retryable?: false, raw: %{session_id: ^id}} = reason
+    else
+      assert reason == {:session_not_found, id}
+    end
+
+    if System.get_env("GEN_AGENT_HEX") != "1" do
+      assert {:ok, _response} = GenAgent.ask(name, "fresh prompt")
+      assert stdin(context.directory, :fresh) == "fresh prompt"
+    end
+  end
+
   test "real wrapper and Port runner preserve arguments, events, and native identity on resume",
        context do
     assert ClaudeWrapper.Runner.impl() == ClaudeWrapper.Runner.Port

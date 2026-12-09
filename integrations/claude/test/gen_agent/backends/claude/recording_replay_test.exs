@@ -81,6 +81,32 @@ defmodule GenAgent.Backends.Claude.RecordingReplayTest do
     end
   end
 
+  test "the missing-resume recording requires the requested ID and no init event" do
+    recording = Path.join(Path.dirname(@directory), "2.1.340/missing-resume.jsonl")
+    assert {:ok, result} = recording |> File.read!() |> StreamEvent.parse()
+    id = result.data["session_id"]
+
+    assert [%{kind: :error, data: %{reason: reason}}] =
+             [result] |> EventTranslator.translate_stream(resume_id: id) |> Enum.to_list()
+
+    if Code.ensure_loaded?(GenAgent.Backend.Error) do
+      assert %{kind: :session_not_found, retryable?: false, raw: %{session_id: ^id}} = reason
+    else
+      assert reason == {:session_not_found, id}
+    end
+
+    init = %StreamEvent{type: "system", data: %{"subtype" => "init", "session_id" => id}}
+
+    for {frames, opts} <- [
+          {[result], []},
+          {[result], [resume_id: "other"]},
+          {[init, result], [resume_id: id]}
+        ] do
+      assert %{kind: :error, data: %{data: %{"subtype" => "error_during_execution"}}} =
+               frames |> EventTranslator.translate_stream(opts) |> Enum.to_list() |> List.last()
+    end
+  end
+
   defp expected_usage("subagent", raw) do
     %{
       input_tokens: 82_458,
