@@ -40,7 +40,7 @@ primitive and is a much cleaner fit for `GenAgent`:
   resends them on each turn.
 - Reasoning models surface reasoning items in the
   output array; this backend ignores them for text extraction but
-  surfaces `reasoning_tokens` in the `:usage` event so patterns
+  surfaces `:reasoning_output_tokens` in the `:usage` event so patterns
   can reason about cost.
 - Built-in tools, streaming, and structured outputs are available
   in future versions without redesigning the session shape.
