@@ -17,6 +17,17 @@ repositories and release workflows.
 Local task delegation and structured IO, which are not published, live in
 [genagent/gen_agent_delegate](https://github.com/genagent/gen_agent_delegate).
 
+For CLI history support, publish the wrappers first, then the Claude and
+Codex adapters with widened requirements. This upgrade needs no new core
+release. Once both adapter updates are on Hex, hosts that read history
+directly can allow the new adapter releases in `mix.exs`, add
+`{:claude_wrapper, "~> 0.23.0"}` and `{:codex_wrapper, "~> 0.12.1"}`, and
+update all four packages together.
+
+```sh
+mix deps.update gen_agent_claude gen_agent_codex claude_wrapper codex_wrapper
+```
+
 Release Please uses the path-based manifest in
 `release-please-config.json` and `.release-please-manifest.json`. Each
 component keeps its own version and release pull request. Core excludes the
