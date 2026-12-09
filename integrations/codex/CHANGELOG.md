@@ -31,6 +31,26 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.9.0](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.8.1...gen_agent_codex-v0.9.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **codex:** turns that report thread.started now begin with an extra, nonterminal :session event. Consumers that match exact event lists, read hd(response.events) or assume the first event carries text must skip it, and it counts toward event capture limits.
+* **codex:** fresh and resumed prompts are sent on stdin with a trailing - in argv, so custom runners and CLI shims must read stdin. Release boot variables are scrubbed from the CLI environment by default. Forcola users need forcola ~> 0.12, so release alongside the Claude adapter upgrade. Launch failures and nonzero exits without a protocol error now surface as {:exit_status, n}, {:spawn, _} or {:stdin_file, _} errors.
+
+### Features
+
+* **codex:** describe backend options with options_schema/0 ([21fbe92](https://github.com/genagent/gen_agent/commit/21fbe92a57af2aceb5fb86fcf49901336a264a28)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+* **codex:** emit :session with the thread id on thread.started ([e5df3fd](https://github.com/genagent/gen_agent/commit/e5df3fdf86b08a7feae875e11ad8e6041fc90cd3))
+* **codex:** share option checks through check_options/1 ([f31b3fd](https://github.com/genagent/gen_agent/commit/f31b3fd4c727106bf9d80ad11d122c66bf9b89a6)), closes [#582](https://github.com/genagent/gen_agent/issues/582)
+* **codex:** upgrade to codex_wrapper 0.10 ([6040d43](https://github.com/genagent/gen_agent/commit/6040d4355df6701ada7571cd3a993ae7fc6b9213))
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.13 ([b8feac1](https://github.com/genagent/gen_agent/commit/b8feac10d9b1d57338047000dbfba1f487c67148))
+
 ## [0.8.1](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.8.0...gen_agent_codex-v0.8.1) (2026-11-01)
 
 
