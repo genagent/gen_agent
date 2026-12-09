@@ -4,6 +4,18 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.8.0](https://github.com/genagent/gen_agent/compare/gen_agent_anthropic-v0.7.0...gen_agent_anthropic-v0.8.0) (2026-12-09)
+
+
+### Features
+
+* **anthropic:** mark credential-carrying options as secret ([a03929b](https://github.com/genagent/gen_agent/commit/a03929b6c7144c9a99af919726b01a28304530a5)), closes [#599](https://github.com/genagent/gen_agent/issues/599)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.14 ([#610](https://github.com/genagent/gen_agent/issues/610)) ([0eb34c6](https://github.com/genagent/gen_agent/commit/0eb34c6c8fbab30b8bbcb96e6f9d20d662d6fa49))
+
 ## [0.7.0](https://github.com/genagent/gen_agent/compare/gen_agent_anthropic-v0.6.0...gen_agent_anthropic-v0.7.0) (2026-12-09)
 
 
