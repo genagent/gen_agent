@@ -33,8 +33,11 @@ defmodule GenAgent.Backends.Claude do
 
   ## Session continuation
 
-  On the first turn, no `:resume` flag is passed. When the terminal
-  `:result` event arrives, `update_session/2` captures `session_id`
+  Pass `resume: id` to `GenAgent.start_agent/2` to continue a stored Claude
+  conversation on the first turn. This option is portable across backends
+  that support resuming sessions.
+
+  When the terminal `:result` event arrives, `update_session/2` captures `session_id`
   from the event data and stores it on the session struct. Under GenAgent,
   `prompt/3` also checkpoints a raw `system` or terminal ID as soon as it
   arrives, so failed and interrupted turns can resume. Subsequent
