@@ -798,7 +798,7 @@ defmodule GenAgent.Backends.OpenAITest do
       assert is_binary(result.session_id)
     end
 
-    test "surfaces reasoning_tokens in the :usage event when present" do
+    test "surfaces reasoning_output_tokens in the :usage event when present" do
       {:ok, session} =
         OpenAI.start_session(
           api_key: "sk-test",
@@ -809,7 +809,7 @@ defmodule GenAgent.Backends.OpenAITest do
       {:ok, events, _} = OpenAI.prompt(session, "hi")
       [usage_event, _] = Enum.to_list(events)
 
-      assert usage_event.data.reasoning_tokens == 128
+      assert usage_event.data.reasoning_output_tokens == 128
       assert usage_event.data.output_tokens == 148
     end
 
@@ -833,7 +833,7 @@ defmodule GenAgent.Backends.OpenAITest do
       assert usage.total_tokens == 15
     end
 
-    test "omits reasoning_tokens when the field is absent" do
+    test "omits reasoning_output_tokens when the field is absent" do
       {:ok, session} =
         OpenAI.start_session(
           api_key: "sk-test",
@@ -843,7 +843,7 @@ defmodule GenAgent.Backends.OpenAITest do
       {:ok, events, _} = OpenAI.prompt(session, "hi")
       [usage_event, _] = Enum.to_list(events)
 
-      refute Map.has_key?(usage_event.data, :reasoning_tokens)
+      refute Map.has_key?(usage_event.data, :reasoning_output_tokens)
     end
 
     test "failed responses emit a terminal error with the API error" do

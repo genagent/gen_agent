@@ -54,7 +54,7 @@ defmodule GenAgent.Backends.OpenAI do
   `output[]` items with `type: "reasoning"` alongside the
   `type: "message"` item. This backend ignores the reasoning items
   entirely when extracting text -- it walks `output[]` looking for
-  the message item -- but surfaces `reasoning_tokens` (from
+  the message item -- but surfaces `:reasoning_output_tokens` (from
   `usage.output_tokens_details.reasoning_tokens`) in the `:usage`
   event when present, so patterns can reason about cost.
   When present, `usage.input_tokens_details.cached_tokens` is also
@@ -713,7 +713,7 @@ defmodule GenAgent.Backends.OpenAI do
           input_tokens: input,
           output_tokens: output,
           total_tokens: total,
-          reasoning_tokens: reasoning,
+          reasoning_output_tokens: reasoning,
           cached_input_tokens: cached,
           context_tokens: if(is_integer(input) and input > 0, do: input)
         }
