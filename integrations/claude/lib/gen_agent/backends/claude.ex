@@ -13,7 +13,8 @@ defmodule GenAgent.Backends.Claude do
   `:no_session_persistence`, which cannot be enabled because this backend
   resumes the CLI session on later turns. Unknown keys return
   `{:error, {:unknown_option, key}}` and malformed values return
-  `{:error, {:invalid_option, key, value}}`:
+  `{:error, {:invalid_option, key, value}}` (`:invalid` in place of a secret value).
+  Malformed option lists also replace secret values with `:invalid`.
 
     * Config: `:binary` (a path or `:bundled`), `:working_dir` (deprecated
       alias `:cwd`), `:env` (a map or `{name, value}` list; `false` unsets),
@@ -45,6 +46,7 @@ defmodule GenAgent.Backends.Claude do
   `options_schema/0` describes every accepted key for hosts, marking the
   session-managed ones `internal: true` and those that affect endpoints,
   credentials, executed code, files or permissions `sensitive: true`.
+  Options that can carry credentials are marked `secret: true`.
   `check_options/1` runs the same checks as `start_session/1` without
   starting a session. `:stream_fn`, when given, must be a 2-arity function.
 
@@ -117,7 +119,7 @@ defmodule GenAgent.Backends.Claude do
   def check_options(opts) do
     cond do
       not Keyword.keyword?(opts) ->
-        {:error, {:invalid_options, opts}}
+        {:error, {:invalid_options, redact_secret_entries(opts)}}
 
       Keyword.get(opts, :no_session_persistence) ->
         {:error, {:unsupported_option, :no_session_persistence}}
@@ -256,6 +258,15 @@ defmodule GenAgent.Backends.Claude do
   @internal_opts [:stream_fn, :resume, :session_id, :continue_session, :no_session_persistence]
 
   # Affect endpoints, credentials, code that runs, files accessed or permissions.
+  @secret_options [
+    :agents_json,
+    :env,
+    :extra_args,
+    :mcp_config,
+    :plugin_urls,
+    :runner_options,
+    :settings
+  ]
   @sensitive_opts [
     :binary,
     :working_dir,
@@ -393,7 +404,8 @@ defmodule GenAgent.Backends.Claude do
          doc: doc,
          internal: name in @internal_opts,
          nullable: name != :stream_fn,
-         sensitive: name in @sensitive_opts
+         sensitive: name in @sensitive_opts,
+         secret: name in @secret_options
        }}
     end)
   end
@@ -587,7 +599,17 @@ defmodule GenAgent.Backends.Claude do
   end
 
   defp check(_key, _value, true), do: :ok
+
+  defp check(key, _value, false) when key in @secret_options,
+    do: {:error, {:invalid_option, key, :invalid}}
+
   defp check(key, value, false), do: {:error, {:invalid_option, key, value}}
+
+  defp redact_secret_entries([{key, _value} | rest]) when key in @secret_options,
+    do: [{key, :invalid} | redact_secret_entries(rest)]
+
+  defp redact_secret_entries([entry | rest]), do: [entry | redact_secret_entries(rest)]
+  defp redact_secret_entries(tail), do: tail
 
   @system_prompt_keys [:system_prompt, :system, :instructions]
 
