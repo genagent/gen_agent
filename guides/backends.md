@@ -359,9 +359,15 @@ does not establish the value.
   `error` or `message` value through, for example the string
   `"stream_truncated"` from the wrapper, so handlers must not assume a
   map.
-  Codex emits `:error` for `turn.failed`, or for an `error`
-  notification when the stream ends without a turn outcome. OpenAI
-  emits `:error` with `{:response_failed, _}`,
+  Codex emits `:error` for `turn.failed` or a wrapper stream failure.
+  Wrapper reasons include `{:exit_status, code}`, `{:spawn, reason}`,
+  `{:signal, signal}`, `{:stdin_file, reason}`, `{:timeout, ms}`,
+  `{:idle_timeout, ms}`, `{:line_too_long, max_bytes}`,
+  `{:invalid_argument, index}`, and `{:argument_list_too_long, details}`.
+  The latest protocol `error` notification supplies the reason on a
+  nonzero exit, signal, or end of stream before a protocol terminal.
+  An existing `turn.completed` or `turn.failed` remains authoritative.
+  OpenAI emits `:error` with `{:response_failed, _}`,
   `{:response_incomplete, _}`, `{:refusal, _}`, or
   `{:unexpected_response_status, _}`. Anthropic does not emit
   `:error`; a refusal is a `:result` with `stop_reason: "refusal"`.
