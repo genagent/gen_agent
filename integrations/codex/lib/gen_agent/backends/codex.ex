@@ -156,7 +156,7 @@ defmodule GenAgent.Backends.Codex do
 
   alias CodexWrapper.{Config, Exec, ExecResume, Runner}
   alias GenAgent.Backend.Error
-  alias GenAgent.Backends.Codex.EventTranslator
+  alias GenAgent.Backends.Codex.{EventTranslator, ResumeStream}
   @compile {:no_warn_undefined, Error}
 
   @config_keys [:binary, :working_dir, :env, :timeout, :idle_timeout_ms, :runner, :release_env]
@@ -459,7 +459,7 @@ defmodule GenAgent.Backends.Codex do
 
   defp default_exec(prompt, %__MODULE__{thread_id: tid} = session) when is_binary(tid) do
     resume = build_exec_resume(tid, prompt, session.exec_opts)
-    {:ok, ExecResume.stream(resume, session.config)}
+    {:ok, ResumeStream.stream(resume, session.config, tid)}
   end
 
   defp build_exec(prompt, exec_opts) do

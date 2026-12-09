@@ -97,10 +97,34 @@ Codex applies `:profile` only when starting a fresh thread. When an agent
 starts with `resume: id`, the profile is unused until a fresh thread is
 started, for example after `GenAgent.reset_session/2`.
 
+### Missing resume sessions
+
+For the built-in Port and Forcola runners, the adapter recognizes the CLI
+missing-thread diagnostic from codex-cli 0.174.0 on exit 1 before any JSON
+event. Classification requires a UUID and the local capture tools. It
+checks the first 8 KiB of stderr for the recorded diagnostic and leaves
+the ordinary stream error in place if the text changes or falls outside
+that prefix. All stderr bytes go to the runner's stderr path and stay
+out of the error reason.
+
+The stream removes its private classification marker directory on close.
+When creating a marker it also sweeps `gen-agent-codex-resume-*`
+directories in the runtime temp directory that belong to the same OS
+user and are older than one hour. This cleans up markers left by
+forcibly stopped turns.
+The error has kind `:session_not_found`, is non-retryable, and carries the
+missing ID in `raw.session_id`. On cores without `GenAgent.Backend.Error`,
+the reason is `{:session_not_found, session_id}`.
+
+The prompt did not reach the model. Clear the ID in host storage and start
+fresh. Core versions with missing-session recovery reset the agent's
+backend session so its next turn starts fresh. The host decides whether
+to submit the failed prompt again.
+
 ## Streaming
 
-The backend uses `CodexWrapper.Exec.stream/2` and
-`CodexWrapper.ExecResume.stream/2`. `handle_stream_event/2` receives
+The backend streams NDJSON through the configured CodexWrapper runner.
+`handle_stream_event/2` receives
 normalized events as they arrive while `ask/3` returns the
 completed turn. `thread.started` supplies the ID used by the next
 turn's `exec resume` command, and is reported at once as `session_id` on
@@ -256,9 +280,10 @@ the `:stdin` option to the child process.
 ### Stderr
 
 Streaming turns parse NDJSON from the CLI's stdout, so the wrapper does not
-merge stderr into it. With the default Port runner, CLI stderr flows to the
-BEAM's own stderr. It does not appear in the `GenAgent.Event` stream and is
-not part of the response.
+merge stderr into it. The default Port runner sends stderr to the BEAM's stderr on fresh and
+resumed turns. See [Missing resume sessions](#missing-resume-sessions) for
+resume classification. CLI stderr is excluded from the `GenAgent.Event`
+stream and the response.
 
 ### Cancellation
 
@@ -329,7 +354,7 @@ outcome, error notification, or wrapper failure returns `:no_terminal_event`.
 
 ### Streaming failures
 
-A nonzero subprocess exit yields `{:exit_status, n}` on either runner.
+A nonzero subprocess exit generally yields `{:exit_status, n}` on either runner.
 Forcola also reports signal termination as `{:signal, signal}`. The latest
 protocol error reason takes precedence over either of these reasons
 when present. Once a protocol terminal has arrived, it remains the

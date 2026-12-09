@@ -342,6 +342,12 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
 
   defp failure_reason(data, fallback), do: data["error"] || data["message"] || fallback
 
+  defp backend_error({:session_not_found, id} = reason) do
+    if Code.ensure_loaded?(Error),
+      do: Error.new(:codex, :session_not_found, %{session_id: id}),
+      else: reason
+  end
+
   defp backend_error(reason) do
     if Code.ensure_loaded?(Error),
       do: Error.normalize(:codex, reason),
