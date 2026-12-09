@@ -31,6 +31,19 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.10.0](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.9.0...gen_agent_codex-v0.10.0) (2026-12-09)
+
+
+### Features
+
+* **codex:** mark credential-carrying options as secret ([7a9b248](https://github.com/genagent/gen_agent/commit/7a9b24899574f478af8633adcd86df133092c82e)), closes [#599](https://github.com/genagent/gen_agent/issues/599)
+* **codex:** report a missing resume session as session_not_found ([f909bd2](https://github.com/genagent/gen_agent/commit/f909bd26fa0e661ba7be8d161ddaec463ef4c8ec)), closes [#601](https://github.com/genagent/gen_agent/issues/601)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.14 ([#610](https://github.com/genagent/gen_agent/issues/610)) ([0eb34c6](https://github.com/genagent/gen_agent/commit/0eb34c6c8fbab30b8bbcb96e6f9d20d662d6fa49))
+
 ## [0.9.0](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.8.1...gen_agent_codex-v0.9.0) (2026-12-09)
 
 
