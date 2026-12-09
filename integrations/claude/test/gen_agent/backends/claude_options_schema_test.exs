@@ -59,6 +59,23 @@ defmodule GenAgent.Backends.ClaudeOptionsSchemaTest do
   defp outcome({:ok, _session}), do: :ok
   defp outcome(error), do: error
 
+  test "marks exactly the credential-carrying options as secret and sensitive" do
+    schema = Claude.options_schema()
+    secret_options = for {name, %{secret: true}} <- schema, do: name
+
+    assert Enum.sort(secret_options) == [
+             :agents_json,
+             :env,
+             :extra_args,
+             :mcp_config,
+             :plugin_urls,
+             :runner_options,
+             :settings
+           ]
+
+    assert Enum.all?(secret_options, &schema[&1].sensitive)
+  end
+
   test "describes exactly the keys start_session/1 accepts" do
     keys = Keyword.keys(Claude.options_schema())
 
@@ -187,9 +204,34 @@ defmodule GenAgent.Backends.ClaudeOptionsSchemaTest do
     refute Keyword.has_key?(opts, :fork_session)
   end
 
+  test "check_options/1 redacts individual secret values and malformed lists" do
+    for key <- [
+          :agents_json,
+          :env,
+          :extra_args,
+          :mcp_config,
+          :plugin_urls,
+          :runner_options,
+          :settings
+        ] do
+      value = {:example, "credential"}
+
+      assert Claude.check_options([{key, value}]) ==
+               {:error, {:invalid_option, key, :invalid}}
+
+      assert Claude.check_options([{key, value}, :malformed]) ==
+               {:error, {:invalid_options, [{key, :invalid}, :malformed]}}
+    end
+  end
+
   # The helper is absent from older supported core versions.
   if Code.ensure_loaded?(GenAgent.Backend) and
        function_exported?(GenAgent.Backend, :validate_options, 2) do
+    test "core validate_options/2 redacts secret values" do
+      assert GenAgent.Backend.validate_options(Claude, env: "x") ==
+               {:error, {:invalid_option, :env, :invalid}}
+    end
+
     test "core validate_options/2 agrees with start_session/1" do
       for {opts, _accepted?} <- @cases do
         assert GenAgent.Backend.validate_options(Claude, opts) ==

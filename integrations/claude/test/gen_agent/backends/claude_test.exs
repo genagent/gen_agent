@@ -84,7 +84,7 @@ defmodule GenAgent.Backends.ClaudeTest do
     end
 
     test "rejects list options given in the wrong shape" do
-      for key <- [:allowed_tools, :disallowed_tools, :tools, :add_dir, :mcp_config] do
+      for key <- [:allowed_tools, :disallowed_tools, :tools, :add_dir] do
         assert {:error, {:invalid_option, ^key, 123}} = Claude.start_session([{key, 123}])
       end
 
@@ -185,7 +185,7 @@ defmodule GenAgent.Backends.ClaudeTest do
             "FOO=bar",
             URI.parse("https://example.com")
           ] do
-        assert {:error, {:invalid_option, :env, ^bad}} = Claude.start_session(env: bad)
+        assert {:error, {:invalid_option, :env, :invalid}} = Claude.start_session(env: bad)
       end
     end
 
