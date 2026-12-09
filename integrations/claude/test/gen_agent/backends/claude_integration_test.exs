@@ -36,7 +36,9 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
           :system_prompt,
           :permission_mode,
           :from_pr,
-          :json_schema
+          :json_schema,
+          # Cores before the portable :resume option pass it through here.
+          :resume
         ])
 
       {:ok, backend_opts, %State{}}
@@ -109,9 +111,12 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
       assert second.terminal.data.cost_usd == second.usage.cost_usd
       assert second.terminal.data.raw["modelUsage"]["claude-haiku-5-5"]["outputTokens"] == 8
 
-      assert :ok = GenAgent.reset_session(name)
-      assert {:ok, reset} = GenAgent.ask(name, "after reset")
-      assert reset.usage == first.usage
+      # GenAgent.reset_session/1 is not in every supported core.
+      if Code.ensure_loaded?(GenAgent) and function_exported?(GenAgent, :reset_session, 1) do
+        assert :ok = GenAgent.reset_session(name)
+        assert {:ok, reset} = GenAgent.ask(name, "after reset")
+        assert reset.usage == first.usage
+      end
     end
 
     test "a cold resume uses the native per-result totals" do
