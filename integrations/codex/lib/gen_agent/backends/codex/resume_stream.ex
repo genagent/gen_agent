@@ -80,9 +80,9 @@ defmodule GenAgent.Backends.Codex.ResumeStream do
 
   defp path_candidates(_path, _binary, _directory), do: []
 
-  # Mirrors ExecResume.stream/2 across supported codex_wrapper versions, including
-  # Command.stdin_opts/2, Config.base_args/1 and Telemetry.exec_metadata/2.
-  # The conformance test checks argv and stdin against the wrapper directly.
+  # Mirrors ExecResume.stream/2, including the wrapper's internal Command.stdin_opts/2,
+  # Config.base_args/1 and Telemetry.exec_metadata/2. The conformance test
+  # compares argv and stdin against the locked codex_wrapper release.
   defp capture(resume, config, id, tools) do
     Telemetry.span_stream(
       [:codex_wrapper, :stream],
