@@ -39,6 +39,7 @@ defmodule GenAgent.Backends.Claude.RecordingReplayTest do
       events = parsed |> EventTranslator.translate_stream() |> Enum.to_list()
       assert Enum.map(events, & &1.kind) == @kinds[context.scenario]
       assert hd(events).data.model == init.data["model"]
+      assert hd(events).data.session_id == init.data["session_id"]
 
       rate_limits = Enum.filter(parsed, &(&1.type == "rate_limit_event"))
       assert rate_limits != []

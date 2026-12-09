@@ -162,6 +162,7 @@ defmodule GenAgent.Backends.CodexExecutableConformanceTest do
     assert response.text == "```text\ncodex-fixture\n```"
 
     assert Enum.map(response.events, & &1.kind) == [
+             :session,
              :text,
              :tool_use,
              :tool_result,
@@ -170,7 +171,7 @@ defmodule GenAgent.Backends.CodexExecutableConformanceTest do
              :result
            ]
 
-    assert Enum.at(response.events, 0).data.text == "I’ll run the command and report its output."
+    assert Enum.at(response.events, 1).data.text == "I’ll run the command and report its output."
 
     fresh_args = args(context.directory, :fresh)
     assert List.last(fresh_args) == "-"
@@ -424,6 +425,7 @@ defmodule GenAgent.Backends.CodexExecutableConformanceTest do
         reason = Transcripts.expected_error(Transcripts.failure())
         assert {:error, ^reason} = GenAgent.ask(name, "replay:#{recording}")
         assert GenAgent.status(name).agent_state.errors == [reason]
+        assert_receive {:stream_event, :session, _}
         assert_receive {:stream_event, :tool_result, _}
         assert_receive {:stream_event, :error, _}
         refute_receive {:stream_event, _, _}

@@ -85,7 +85,7 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
 
     assert Enum.at(events, 1).data["item"]["type"] == "error"
 
-    assert [%Event{kind: :tool_result, data: %{"type" => "error"}}] =
+    assert [%Event{kind: :session}, %Event{kind: :tool_result, data: %{"type" => "error"}}] =
              EventTranslator.translate(Enum.take(events, 3))
 
     observer = self()
@@ -96,7 +96,7 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
         event
       end)
 
-    assert [%Event{kind: :tool_result, data: %{"type" => "error"}}, terminal] =
+    assert [%Event{kind: :session}, %Event{kind: :tool_result}, terminal] =
              EventTranslator.translate_stream(stream) |> Enum.to_list()
 
     assert_receive :reached_turn_failed
@@ -127,10 +127,81 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
       translated = EventTranslator.translate(events)
 
       assert [
+               %Event{kind: :session, data: %{session_id: "thread-abc"}},
                %Event{kind: :text, data: %{text: "hi"}},
                %Event{kind: :usage, data: %{input_tokens: 10, output_tokens: 2}},
                %Event{kind: :result, data: %{session_id: "thread-abc"}}
              ] = translated
+    end
+
+    test "emits the recorded thread ID as soon as thread.started arrives" do
+      [started | _] = Transcripts.load("success")
+      id = started.data["thread_id"]
+
+      assert [%Event{kind: :session, data: data}] = EventTranslator.translate([started])
+      assert data == %{session_id: id}
+    end
+
+    test "a valid start followed by an unusable one keeps the valid ID" do
+      for bad <- [nil, "", 7] do
+        translated =
+          EventTranslator.translate([
+            event("thread.started", %{"thread_id" => "thread-a"}),
+            event("thread.started", %{"thread_id" => bad}),
+            event("turn.completed", %{})
+          ])
+
+        assert [
+                 %Event{kind: :session, data: %{session_id: "thread-a"}},
+                 %Event{kind: :result, data: %{session_id: "thread-a"}}
+               ] = translated
+      end
+    end
+
+    test "repeated identical starts emit each and report the same ID on the result" do
+      translated =
+        EventTranslator.translate([
+          event("thread.started", %{"thread_id" => "thread-a"}),
+          event("thread.started", %{"thread_id" => "thread-a"}),
+          event("turn.completed", %{})
+        ])
+
+      assert [
+               %Event{kind: :session, data: %{session_id: "thread-a"}},
+               %Event{kind: :session, data: %{session_id: "thread-a"}},
+               %Event{kind: :result, data: %{session_id: "thread-a"}}
+             ] = translated
+    end
+
+    test "a distinct second start is emitted and the last ID reaches the result" do
+      translated =
+        EventTranslator.translate([
+          event("thread.started", %{"thread_id" => "thread-a"}),
+          event("thread.started", %{"thread_id" => "thread-b"}),
+          event("turn.completed", %{})
+        ])
+
+      assert [
+               %Event{kind: :session, data: %{session_id: "thread-a"}},
+               %Event{kind: :session, data: %{session_id: "thread-b"}},
+               %Event{kind: :result, data: %{session_id: "thread-b"}}
+             ] = translated
+    end
+
+    test "a resumed thread reports the ID the CLI supplies, same or different" do
+      for reported <- ["thread-prior", "thread-forked"] do
+        assert [%Event{kind: :session, data: %{session_id: ^reported}}] =
+                 EventTranslator.translate([event("thread.started", %{"thread_id" => reported})])
+      end
+    end
+
+    test "emits no :session event for a thread.started without a usable ID" do
+      for thread_id <- [nil, ""] do
+        assert [] =
+                 EventTranslator.translate([
+                   event("thread.started", %{"thread_id" => thread_id})
+                 ])
+      end
     end
 
     test "emits a :result event with nil session_id when thread.started is missing" do
@@ -261,6 +332,7 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
 
       assert Enum.map(translated, & &1.kind) ==
                [
+                 :session,
                  :tool_use,
                  :tool_result,
                  :tool_use,
@@ -273,11 +345,11 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
                  :result
                ]
 
-      assert Enum.at(translated, 1).data["id"] == "call-2"
-      assert Enum.at(translated, 3).data["aggregated_output"] == "fixture"
-      assert Enum.at(translated, 4).data["status"] == "failed"
-      assert Enum.at(translated, 6).data["query"] == "example"
-      assert Enum.at(translated, 8).data["receiver_thread_ids"] == ["t-2"]
+      assert Enum.at(translated, 2).data["id"] == "call-2"
+      assert Enum.at(translated, 4).data["aggregated_output"] == "fixture"
+      assert Enum.at(translated, 5).data["status"] == "failed"
+      assert Enum.at(translated, 7).data["query"] == "example"
+      assert Enum.at(translated, 9).data["receiver_thread_ids"] == ["t-2"]
       assert List.last(translated).data.session_id == "t-1"
     end
 
@@ -351,7 +423,9 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
         fn _ -> :ok end
       )
 
-    [first | rest] = EventTranslator.translate_stream(raw) |> Enum.to_list()
+    [%Event{kind: :session}, first | rest] =
+      EventTranslator.translate_stream(raw) |> Enum.to_list()
+
     assert first.kind == :text
     assert first.data.text == "early"
     assert_receive :terminal_read
@@ -526,7 +600,15 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
                  &{&1.kind, &1.data}
                )
 
-      assert Enum.map(translated, & &1.kind) == [:text, :tool_result, :text, :usage, :result]
+      assert Enum.map(translated, & &1.kind) == [
+               :session,
+               :text,
+               :tool_result,
+               :text,
+               :usage,
+               :result
+             ]
+
       refute Map.has_key?(List.last(translated).data, :text)
 
       response = Response.from_events(translated)
@@ -538,9 +620,17 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
       translated =
         EventTranslator.translate(commentary_then_json(), response_text: :final_message)
 
-      assert Enum.map(translated, & &1.kind) == [:text, :tool_result, :text, :usage, :result]
-      assert Enum.at(translated, 0).data == %{text: @commentary, message_boundary: true}
-      assert Enum.at(translated, 2).data == %{text: @final_json, message_boundary: true}
+      assert Enum.map(translated, & &1.kind) == [
+               :session,
+               :text,
+               :tool_result,
+               :text,
+               :usage,
+               :result
+             ]
+
+      assert Enum.at(translated, 1).data == %{text: @commentary, message_boundary: true}
+      assert Enum.at(translated, 3).data == %{text: @final_json, message_boundary: true}
 
       assert List.last(translated).data == %{
                session_id: "t-json",
@@ -660,7 +750,7 @@ defmodule GenAgent.Backends.Codex.EventTranslatorTest do
         event("turn.failed", %{"error" => "rate limited"})
       ]
 
-      assert [%Event{kind: :error, data: %{reason: reason}}] =
+      assert [%Event{kind: :session}, %Event{kind: :error, data: %{reason: reason}}] =
                EventTranslator.translate(events)
 
       assert reason == Transcripts.expected_error("rate limited")

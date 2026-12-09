@@ -380,7 +380,7 @@ values by `GenAgent.Backends.Claude.EventTranslator`:
 
 | Claude event | GenAgent event |
 |---|---|
-| `"system"` init | `:session` with model, permission mode, and tool names; later system events are filtered |
+| `"system"` init | `:session` with session ID, model, permission mode, and tool names; later system events are filtered |
 | `"assistant"` | `:text` and `:tool_use` from ordered content blocks |
 | `"user"` | `:tool_result` from tool-result content blocks |
 | `"stream_event"` with text delta | immediate `:text`; completed assistant text is deduplicated |
@@ -412,7 +412,7 @@ reason directly.
 so one turn's events mix both key types.
 
 - `:text` -- `%{text: String.t()}`.
-- `:session` -- `%{model: String.t(), permission_mode: String.t(), tools: [String.t()]}` from the CLI's init event. Missing fields are omitted; unrelated raw fields are not forwarded.
+- `:session` -- `%{session_id: String.t(), model: String.t(), permission_mode: String.t(), tools: [String.t()]}` from the CLI's init event. Missing fields are omitted; unrelated raw fields are not forwarded. `session_id` arrives before the turn ends: pass it on from `handle_stream_event/2` to resume a turn that is interrupted or times out.
 - `:tool_use` -- the raw block, for example
   `%{"type" => "tool_use", "id" => "toolu_...", "name" => "Read", "input" => %{"file_path" => "lib/foo.ex"}}`.
   `"input"` is the tool's argument map. Other fields the CLI includes, such

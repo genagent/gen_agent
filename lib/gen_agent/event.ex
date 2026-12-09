@@ -9,6 +9,7 @@ defmodule GenAgent.Event do
   ## Event kinds
 
     * `:session` -- backend-reported session metadata, such as the model.
+      See "Session ids" below.
     * `:text` -- an assistant text chunk (delta). `data` carries `%{text: String.t()}`.
       A backend can set `message_boundary: true` when the text starts a
       separate completed assistant message rather than continuing a delta.
@@ -22,6 +23,34 @@ defmodule GenAgent.Event do
 
   Exactly one terminal event (`:result` or `:error`) is emitted per turn.
   Custom atom kinds are also accepted by `new/2` and are nonterminal.
+
+  ## Session ids
+
+  The `:session` event's `data` carries `session_id: String.t()` when the
+  backend knows it. The key is omitted otherwise, and a turn can have no
+  `:session` event at all.
+
+  The CLI backends (`GenAgent.Backends.Claude` and `GenAgent.Backends.Codex`)
+  emit it as soon as the CLI reports the id, before the turn ends. Backends
+  that cannot (the HTTP backends report their id only on the terminal
+  `:result`) give no such promise.
+
+  With an early id, a host can resume a conversation after a turn that
+  fails, is interrupted, hits the watchdog, or crashes. Core already
+  checkpoints a CLI backend's id for later turns on the same surviving
+  agent. The handoff below matters when the host needs the id independently
+  of that agent, for example to resume after the agent is gone.
+
+  Read it in `c:GenAgent.handle_stream_event/2`, which sees every event as
+  it is consumed. In the callback, hand the id off right away (for example
+  by sending it to another process): agent state returned during a turn is
+  lost if the turn is interrupted, times out, or crashes.
+
+  The opt-in `stream_to:` relay of `GenAgent.tell_with_completion/5` and
+  `GenAgent.Client.submit_with_completion/4` is best effort. It runs after
+  the callback, so an event can be lost if the callback crashes or the
+  request ends before the event is forwarded. Do not rely on it alone for
+  the id.
 
   ## Usage keys
 
