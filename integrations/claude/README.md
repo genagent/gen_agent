@@ -109,7 +109,7 @@ when your application requires every one. The limits are GenAgent
 
 To continue a prior conversation after the agent process restarts, save
 `response.session_id` and pass it to `GenAgent.start_agent/2` as `resume: id`.
-This requires the first `gen_agent` core release after 0.12.0. Return the same
+This requires `gen_agent` core 0.13.0 or later. Return the same
 working directory as before in the options from `init_agent/1`.
 
 ```elixir
@@ -489,7 +489,7 @@ default. They burn real tokens -- keep them cheap.
 
 ## Core compatibility
 
-The Hex dependency supports GenAgent core 0.6.x through 0.12.x. Source
+The Hex dependency supports GenAgent core 0.6.x through 0.13.x. Source
 checkouts continue to use the local core path.
 
 

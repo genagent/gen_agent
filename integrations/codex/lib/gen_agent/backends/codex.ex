@@ -11,8 +11,8 @@ defmodule GenAgent.Backends.Codex do
   ## Session continuation
 
   Pass `resume: id` to `GenAgent.start_agent/2` to continue a stored Codex
-  thread on the first turn. This portable option requires the first
-  `gen_agent` core release after 0.12.0.
+  thread on the first turn. This portable option requires
+  `gen_agent` core 0.13.0 or later.
 
   Codex reports its persistent thread identifier as `thread_id` in the
   first `thread.started` event of a turn, not in the terminal

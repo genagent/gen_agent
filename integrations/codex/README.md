@@ -90,8 +90,8 @@ code required.
 
 To continue a thread after an agent restart, save `response.session_id`
 and pass it to `GenAgent.start_agent/2` as `resume: id` alongside the usual
-agent options. This portable option requires the first `gen_agent` core
-release after 0.12.0. The first turn uses `codex exec resume`.
+agent options. This portable option requires `gen_agent` core
+0.13.0 or later. The first turn uses `codex exec resume`.
 
 Codex applies `:profile` only when starting a fresh thread. When an agent
 starts with `resume: id`, the profile is unused until a fresh thread is
@@ -386,7 +386,7 @@ default. They burn real tokens -- keep them cheap.
 
 ## Core compatibility
 
-The Hex dependency supports GenAgent core 0.6.x through 0.12.x. Source
+The Hex dependency supports GenAgent core 0.6.x through 0.13.x. Source
 checkouts continue to use the local core path.
 
 
