@@ -171,6 +171,20 @@ A backend that emits one event per small delta uses the event budget
 faster than one that emits completed messages. Checkpoints are not
 events and do not count against either limit.
 
+Any added nonterminal event also counts. The Codex backend now emits a
+leading `:session` event on `thread.started`, so a turn near a limit can
+retain one fewer later event than before, even if the consumer filters
+`:session` out afterwards.
+
+### Codex: the leading `:session` event
+
+Codex turns now begin with a nonterminal `:session` event carrying
+`session_id` (the thread id), where `thread.started` used to be filtered.
+The order of the other events is unchanged. Consumers that match exact
+event lists, read `hd(response.events)` or assume the first event is
+`:text`, or depend on the capture limits above, need updating. Consumers
+that ignore `:session` see no other change.
+
 ### Start errors
 
 `init_impl/1` in server.ex calls `start_session/1` after
