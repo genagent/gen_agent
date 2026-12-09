@@ -622,18 +622,7 @@ defmodule GenAgent.Server do
   end
 
   defp dispatch_event({:call, from}, :reset_session, :idle, %Data{} = data) do
-    result =
-      if function_exported?(data.backend, :reset_session, 1) do
-        try do
-          data.backend.reset_session(data.backend_session)
-        catch
-          _kind, reason -> {:error, {:backend_reset_failed, callback_failure_kind(reason)}}
-        end
-      else
-        {:error, :unsupported}
-      end
-
-    case result do
+    case reset_backend_session(data) do
       {:ok, session} ->
         {:keep_state, %{data | backend_session: session}, [{:reply, from, :ok}]}
 
@@ -2108,6 +2097,39 @@ defmodule GenAgent.Server do
 
   defp decision_to_transition({:halt, state}), do: {:halt, state}
 
+  defp reset_backend_session(data) do
+    if function_exported?(data.backend, :reset_session, 1) do
+      try do
+        data.backend.reset_session(data.backend_session)
+      catch
+        _kind, reason -> {:error, {:backend_reset_failed, callback_failure_kind(reason)}}
+      end
+    else
+      {:error, :unsupported}
+    end
+  end
+
+  defp clear_missing_session(data, %GenAgent.Backend.Error{kind: :session_not_found}) do
+    case reset_backend_session(data) do
+      {:ok, session} ->
+        %{data | backend_session: session}
+
+      failure ->
+        Logger.warning(
+          "GenAgent could not reset backend #{inspect(data.backend)} after session_not_found " <>
+            "(#{reset_failure_kind(failure)})"
+        )
+
+        data
+    end
+  end
+
+  defp clear_missing_session(data, _reason), do: data
+
+  defp reset_failure_kind({:error, :unsupported}), do: :unsupported
+  defp reset_failure_kind({:error, _reason}), do: :failed
+  defp reset_failure_kind(_result), do: :invalid_reset_result
+
   defp finish_error(data, current, reason) do
     duration_ms = max(System.monotonic_time(:millisecond) - current.started_at, 0)
 
@@ -2133,7 +2155,7 @@ defmodule GenAgent.Server do
         decision_state
       )
 
-    data = retire_task(data, current)
+    data = data |> retire_task(current) |> clear_missing_session(reason)
     data = %{data | agent_state: hooked_state, current_request: nil}
 
     {data, reply_actions, owned_retry?} =

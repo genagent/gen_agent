@@ -8,6 +8,19 @@ defmodule GenAgent.Backend.Error do
   header value (seconds or an HTTP date) when the provider supplies one.
   `:raw` retains the original provider value for provider-specific handling.
   Neither `:message` nor `:raw` should be logged without considering secrets.
+
+  `:session_not_found` is a non-retryable failure for a missing resume
+  target. The failed turn's prompt did not reach the model. The missing ID
+  is in `raw.session_id`. Adapters on older cores without this module return
+  `{:session_not_found, session_id}` as the plain error reason.
+
+  Hosts should clear their stored ID and start a fresh session. Core clears
+  its own backend session context via `c:GenAgent.Backend.reset_session/1`
+  when the backend supports it and the reset succeeds. The next turn starts
+  fresh, including prompts already queued and any retry requested by
+  `c:GenAgent.handle_error/3`. The host or agent's error callback decides
+  whether to resubmit the failed prompt. If reset fails or is unsupported,
+  core logs a warning and keeps the backend session context.
   """
 
   @enforce_keys [:provider, :kind, :retryable?]
