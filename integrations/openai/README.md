@@ -300,7 +300,7 @@ mix test --only live
 
 ## Core compatibility
 
-The Hex dependency supports GenAgent core 0.2.x through 0.13.x. Source
+The Hex dependency supports GenAgent core 0.2.x through 0.14.x. Source
 checkouts continue to use the local core path.
 
 

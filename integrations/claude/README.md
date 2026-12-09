@@ -156,7 +156,7 @@ missing ID in `raw.session_id`. On cores without `GenAgent.Backend.Error`,
 the reason is `{:session_not_found, session_id}`.
 
 The prompt did not reach the model. Clear the ID in host storage and start
-fresh. Core versions with missing-session recovery reset the agent's
+fresh. Core 0.14.0 and later reset the agent's
 backend session so its next turn starts fresh. The host decides whether
 to submit the failed prompt again.
 
@@ -532,7 +532,7 @@ default. They burn real tokens -- keep them cheap.
 
 ## Core compatibility
 
-The Hex dependency supports GenAgent core 0.6.x through 0.13.x. Source
+The Hex dependency supports GenAgent core 0.6.x through 0.14.x. Source
 checkouts continue to use the local core path.
 
 
