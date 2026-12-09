@@ -141,6 +141,7 @@ defmodule GenAgent.Backends.Codex do
   host- and backend-managed ones `internal: true` and those that affect
   endpoints, credentials, executed code, files or permissions
   `sensitive: true`.
+  Options that can carry credentials are marked `secret: true`.
 
   `check_options/1` runs the same checks as `start_session/1` without
   starting a session. Values of the wrong type return
@@ -242,6 +243,7 @@ defmodule GenAgent.Backends.Codex do
   @internal_keys [:exec_fn | @noop_keys]
 
   # Affect endpoints, credentials, code that runs, files accessed or permissions.
+  @secret_options [:config_overrides, :env]
   @sensitive_keys [
     :binary,
     :working_dir,
@@ -294,7 +296,8 @@ defmodule GenAgent.Backends.Codex do
          doc: doc,
          internal: name in @internal_keys,
          nullable: name != :exec_fn,
-         sensitive: name in @sensitive_keys
+         sensitive: name in @sensitive_keys,
+         secret: name in @secret_options
        }}
     end)
   end
@@ -342,7 +345,7 @@ defmodule GenAgent.Backends.Codex do
         check_types(opts)
       end
     else
-      {:error, {:invalid_options, opts}}
+      {:error, {:invalid_options, redact_secret_entries(opts)}}
     end
   end
 
@@ -593,9 +596,16 @@ defmodule GenAgent.Backends.Codex do
     end)
   end
 
-  # Environment values may be credentials, so they are not echoed.
-  defp invalid_type(:env, _value), do: {:error, {:invalid_option, :env, :invalid}}
+  defp invalid_type(key, _value) when key in @secret_options,
+    do: {:error, {:invalid_option, key, :invalid}}
+
   defp invalid_type(key, value), do: {:error, {:invalid_option, key, value}}
+
+  defp redact_secret_entries([{key, _value} | rest]) when key in @secret_options,
+    do: [{key, :invalid} | redact_secret_entries(rest)]
+
+  defp redact_secret_entries([entry | rest]), do: [entry | redact_secret_entries(rest)]
+  defp redact_secret_entries(tail), do: tail
 
   defp valid_type?(:exec_fn, value), do: is_function(value, 2)
   defp valid_type?(_key, nil), do: true
