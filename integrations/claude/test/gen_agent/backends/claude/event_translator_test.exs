@@ -214,6 +214,99 @@ defmodule GenAgent.Backends.Claude.EventTranslatorTest do
              }
     end
 
+    test "subtracts token baselines per model and falls back to summed model cost" do
+      previous = %{
+        "modelUsage" => %{
+          "main" => %{"inputTokens" => 10, "outputTokens" => 5, "costUSD" => 0.02},
+          "old-helper" => %{"inputTokens" => 50, "outputTokens" => 9, "costUSD" => 0.01}
+        }
+      }
+
+      current = %{
+        "modelUsage" => %{
+          "main" => %{"inputTokens" => 13, "outputTokens" => 6, "costUSD" => 0.04},
+          "new-helper" => %{"inputTokens" => 4, "outputTokens" => 2, "costUSD" => 0.01}
+        }
+      }
+
+      assert [%Event{kind: :usage, data: usage}, %Event{kind: :result, data: result}] =
+               [stream_event("result", current)]
+               |> EventTranslator.translate_stream(
+                 usage_baseline: EventTranslator.usage_total(previous)
+               )
+               |> Enum.to_list()
+
+      assert usage.input_tokens == 7
+      assert usage.output_tokens == 3
+      assert_in_delta usage.cost_usd, 0.02, 1.0e-10
+      assert result.cost_usd == usage.cost_usd
+    end
+
+    test "uses native counters and costs across models even when cumulative totals decrease" do
+      baseline = %{models: %{"main" => %{"outputTokens" => 100}}, cost: 1.0}
+
+      result =
+        stream_event("result", %{
+          "total_cost_usd" => 0.4,
+          "usage" => %{"input_tokens" => 2, "output_tokens" => 1},
+          "modelUsage" => %{"main" => %{"outputTokens" => 40}},
+          "model_usage_since_last_result" => %{
+            "main" => %{"inputTokens" => 2, "outputTokens" => 1, "costUSD" => 0.02},
+            "helper" => %{"inputTokens" => 3, "outputTokens" => 4, "costUSD" => 0.01}
+          }
+        })
+
+      assert [%Event{kind: :usage, data: usage}, %Event{kind: :result, data: terminal}] =
+               [result]
+               |> EventTranslator.translate_stream(usage_baseline: baseline)
+               |> Enum.to_list()
+
+      assert usage.input_tokens == 5
+      assert usage.output_tokens == 5
+      assert_in_delta usage.cost_usd, 0.03, 1.0e-10
+      assert terminal.cost_usd == usage.cost_usd
+    end
+
+    test "omits cost when native usage does not give a cost for every model" do
+      result =
+        stream_event("result", %{
+          "total_cost_usd" => 1.0,
+          "model_usage_since_last_result" => %{
+            "main" => %{"outputTokens" => 1, "costUSD" => 0.01},
+            "helper" => %{"outputTokens" => 2}
+          }
+        })
+
+      assert [%Event{kind: :usage, data: %{output_tokens: 3}}, %Event{kind: :result, data: data}] =
+               EventTranslator.translate(result)
+
+      refute Map.has_key?(data, :cost_usd)
+    end
+
+    test "a decrease in a counter or cost invalidates the whole legacy baseline" do
+      baseline = %{
+        models: %{"main" => %{"outputTokens" => 100, "costUSD" => 1.0}},
+        cost: 1.0
+      }
+
+      for {output, model_cost, total_cost} <- [{40, 1.1, 1.1}, {150, 1.1, 0.4}, {150, 0.4, 1.1}] do
+        result =
+          stream_event("result", %{
+            "total_cost_usd" => total_cost,
+            "usage" => %{"input_tokens" => 5, "output_tokens" => 7},
+            "modelUsage" => %{"main" => %{"outputTokens" => output, "costUSD" => model_cost}}
+          })
+
+        assert [%Event{kind: :usage, data: usage}, %Event{kind: :result, data: terminal}] =
+                 [result]
+                 |> EventTranslator.translate_stream(usage_baseline: baseline)
+                 |> Enum.to_list()
+
+        assert usage == %{input_tokens: 5, output_tokens: 7}
+        refute Map.has_key?(terminal, :cost_usd)
+      end
+    end
+
     test "omits total input when uncached input is missing" do
       for payload <- [
             %{"usage" => %{"cache_read_input_tokens" => 7, "cache_creation_input_tokens" => 3}},

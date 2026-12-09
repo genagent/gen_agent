@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* **claude:** use the CLI's per-result tokens and cost, including on cold
+  resumes and error results. Keep a session baseline for older CLI results
+  and fall back to top-level usage when their cumulative counters decrease.
+  See [Migrating usage accounting](README.md#migrating-usage-accounting).
+
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
 ## [0.5.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.4.0...gen_agent_claude-v0.5.0) (2026-10-28)

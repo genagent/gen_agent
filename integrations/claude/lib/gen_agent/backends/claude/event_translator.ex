@@ -16,8 +16,8 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     * `:context_tokens` -- the prompt size of the turn's last top-level model
       call: its `input_tokens + cache_read_input_tokens +
       cache_creation_input_tokens`. Turn totals prefer the terminal
-      `modelUsage` counters, which include subagent calls. Subagent calls
-      (with a `parent_tool_use_id`) have their own context.
+      `model_usage_since_last_result` counters, which include subagent calls.
+      Subagent calls (with a `parent_tool_use_id`) have their own context.
     * `:context_window` -- `contextWindow` from the terminal `modelUsage`
       entry for that call's model, or from the only entry when there is one.
 
@@ -43,8 +43,7 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     * `"result"` -- emits `:usage` when token counts or cost are present, then
       terminal `:result` on success or `:error` when `is_error` or an
       error subtype is reported. Failure reason keeps subtype, message,
-      session ID, cost and usage. Claude reports cost as
-      `total_cost_usd`; we normalize it to `:cost_usd`.
+      session ID, cost and usage. Per-turn cost is normalized to `:cost_usd`.
       Success `:result` data also carries the raw result map under `:raw`
       (`structured_output`, `stop_reason`, `permission_denials`, ...). An
       empty or absent result omits `:text`, so `GenAgent.Response` assembles
@@ -115,7 +114,7 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     with_parent([Event.new(:tool_result, data)], data)
   end
 
-  def translate(%StreamEvent{type: "result", data: data}), do: result_events(data)
+  def translate(%StreamEvent{type: "result", data: data}), do: result_events(data, :fresh)
 
   def translate(%StreamEvent{type: "error", data: data}) do
     reason = data["error"] || data["message"] || :unknown
@@ -124,24 +123,29 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
 
   def translate(%StreamEvent{}), do: []
 
-  defp result_events(data) do
+  defp result_events(data, baseline) do
+    usage = extract_usage(data, baseline)
+    cost = usage && usage[:cost_usd]
+
     usage_event =
-      case extract_usage(data) do
+      case usage do
         nil -> []
         usage -> [Event.new(:usage, usage)]
       end
 
     terminal =
-      if failed_result?(data), do: error_result_event(data), else: success_result_event(data)
+      if failed_result?(data),
+        do: error_result_event(data, usage, cost),
+        else: success_result_event(data, cost)
 
     usage_event ++ [terminal]
   end
 
-  defp success_result_event(data) do
+  defp success_result_event(data, cost) do
     event_data = %{
       text: nonempty_string(data["result"]),
       session_id: data["session_id"],
-      cost_usd: data["total_cost_usd"] || data["cost_usd"],
+      cost_usd: cost,
       duration_ms: data["duration_ms"],
       num_turns: data["num_turns"],
       is_error: data["is_error"] || false,
@@ -151,7 +155,7 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     Event.new(:result, drop_nil_values(event_data))
   end
 
-  defp error_result_event(data) do
+  defp error_result_event(data, usage, cost) do
     reason = %{
       provider: :claude,
       subtype: data["subtype"],
@@ -159,8 +163,8 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
       errors: nonempty_list(data["errors"]),
       num_turns: data["num_turns"],
       session_id: data["session_id"],
-      cost_usd: data["total_cost_usd"] || data["cost_usd"],
-      usage: extract_usage(data)
+      cost_usd: cost,
+      usage: usage
     }
 
     Event.new(:error, %{reason: backend_error(drop_nil_values(reason)), data: data})
@@ -175,20 +179,28 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
   @doc """
   Translate an enumerable of `StreamEvent` values into an enumerable of
   `GenAgent.Event` values, flattening empty translations.
+
+  Pass `:usage_baseline` from the previous result, or `nil` when resuming
+  without one. By default the stream is treated as a fresh turn.
   """
-  @spec translate_stream(Enumerable.t()) :: Enumerable.t()
-  def translate_stream(stream) do
+  @spec translate_stream(Enumerable.t(), keyword()) :: Enumerable.t()
+  def translate_stream(stream, opts \\ []) do
+    baseline = Keyword.get(opts, :usage_baseline, :fresh)
+
     initial = %{
       partial_text_by_parent: %{},
       seen_calls: MapSet.new(),
       model: nil,
-      last_call: nil
+      last_call: nil,
+      usage_baseline: baseline
     }
 
     Stream.transform(stream, initial, fn raw, state ->
       model = model_for(raw, state.model)
       last_call = last_call_for(raw, state.last_call)
-      events = raw |> translate_with_model(model) |> put_context(raw, last_call)
+
+      events =
+        raw |> translate_with_model(model, state.usage_baseline) |> put_context(raw, last_call)
 
       parent = parent_tool_use_id(raw.data)
       partial_text = Map.get(state.partial_text_by_parent, parent, "")
@@ -219,10 +231,14 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
          partial_text_by_parent: partial_text_by_parent,
          seen_calls: seen_calls,
          model: model,
-         last_call: last_call
+         last_call: last_call,
+         usage_baseline: next_baseline(raw, state.usage_baseline)
        }}
     end)
   end
+
+  defp next_baseline(%StreamEvent{type: "result", data: data}, _previous), do: usage_total(data)
+  defp next_baseline(_raw, previous), do: previous
 
   # The last top-level assistant message carries the usage of the turn's most
   # recent model call, which is the current conversation size.
@@ -297,10 +313,12 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
 
   defp model_for(_raw, previous), do: previous
 
-  defp translate_with_model(%StreamEvent{type: "result"} = raw, model) when is_binary(model),
-    do: Enum.map(translate(raw), &put_terminal_model(&1, model))
+  defp translate_with_model(%StreamEvent{type: "result", data: data}, model, baseline) do
+    events = result_events(data, baseline)
+    if is_binary(model), do: Enum.map(events, &put_terminal_model(&1, model)), else: events
+  end
 
-  defp translate_with_model(raw, _model), do: translate(raw)
+  defp translate_with_model(raw, _model, _baseline), do: translate(raw)
 
   defp put_terminal_model(%Event{kind: kind} = event, model) when kind in [:result, :error],
     do: %{event | data: Map.put(event.data, :model, model)}
@@ -427,35 +445,105 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     |> Map.new()
   end
 
-  defp extract_usage(data) do
-    counters =
-      case model_token_totals(data["modelUsage"]) do
-        totals when map_size(totals) > 0 -> totals
-        _ -> result_token_counters(data["usage"])
-      end
+  @doc false
+  def usage_total(data) do
+    models = data["modelUsage"]
+
+    %{
+      models: models,
+      cost:
+        numeric_cost(data["total_cost_usd"]) || model_cost(models) ||
+          numeric_cost(data["cost_usd"])
+    }
+  end
+
+  defp numeric_cost(cost) when is_number(cost), do: cost
+  defp numeric_cost(_cost), do: nil
+
+  defp model_cost(models) when is_map(models) and map_size(models) > 0 do
+    costs = for {_, %{"costUSD" => cost}} <- models, is_number(cost), do: cost
+    if length(costs) == map_size(models), do: Enum.sum(costs)
+  end
+
+  defp model_cost(_), do: nil
+
+  defp extract_usage(data, baseline) do
+    {counters, cost} = turn_usage(data, baseline)
+    counters = if counters == %{}, do: result_token_counters(data["usage"]), else: counters
 
     values =
       counters
       |> put_inclusive_input()
-      |> Map.put(:cost_usd, data["total_cost_usd"] || data["cost_usd"])
+      |> Map.put(:cost_usd, cost)
       |> drop_nil_values()
 
     if map_size(values) == 0, do: nil, else: values
   end
 
-  defp model_token_totals(%{} = model_usage) do
-    models = Enum.filter(Map.values(model_usage), &is_map/1)
+  defp turn_usage(%{"model_usage_since_last_result" => %{} = models}, _baseline) do
+    {model_token_totals(models, %{}), model_cost(models)}
+  end
 
-    fields = [
-      input_tokens: "inputTokens",
-      output_tokens: "outputTokens",
-      cached_input_tokens: "cacheReadInputTokens",
-      cache_write_input_tokens: "cacheCreationInputTokens",
-      reasoning_output_tokens: "thinkingTokens"
+  defp turn_usage(data, :fresh) do
+    total = usage_total(data)
+    {model_token_totals(total.models, %{}), total.cost}
+  end
+
+  defp turn_usage(data, %{models: previous, cost: previous_cost}) do
+    total = usage_total(data)
+
+    if decreased?(total.cost, previous_cost) or models_decreased?(total.models, previous) do
+      {%{}, nil}
+    else
+      {model_token_totals(total.models, previous), cost_delta(total.cost, previous_cost)}
+    end
+  end
+
+  defp turn_usage(_data, nil), do: {%{}, nil}
+
+  defp cost_delta(cost, previous) when is_number(cost) and is_number(previous),
+    do: cost - previous
+
+  defp cost_delta(_cost, _previous), do: nil
+
+  @model_token_fields [
+    input_tokens: "inputTokens",
+    output_tokens: "outputTokens",
+    cached_input_tokens: "cacheReadInputTokens",
+    cache_write_input_tokens: "cacheCreationInputTokens",
+    reasoning_output_tokens: "thinkingTokens"
+  ]
+
+  defp models_decreased?(models, previous) when is_map(models) and is_map(previous) do
+    keys = [
+      "costUSD",
+      "webSearchRequests",
+      "cacheCreationEphemeral5mInputTokens",
+      "cacheCreationEphemeral1hInputTokens"
+      | Keyword.values(@model_token_fields)
     ]
 
-    for {field, key} <- fields,
-        counts = Enum.filter(Enum.map(models, & &1[key]), &is_integer/1),
+    Enum.any?(models, fn
+      {model, %{} = entry} ->
+        prior = Map.get(previous, model)
+
+        is_map(prior) and Enum.any?(keys, &decreased?(entry[&1], prior[&1]))
+
+      _ ->
+        false
+    end)
+  end
+
+  defp models_decreased?(_models, _previous), do: false
+
+  defp decreased?(current, previous),
+    do: is_number(current) and is_number(previous) and current < previous
+
+  defp model_token_totals(models, previous) when is_map(models) and is_map(previous) do
+    models = Enum.filter(models, fn {_model, entry} -> is_map(entry) end)
+
+    for {field, key} <- @model_token_fields,
+        counts = model_counts(models, previous, key),
         counts != [],
         field != :input_tokens or length(counts) == length(models),
         into: %{} do
@@ -463,7 +551,16 @@ defmodule GenAgent.Backends.Claude.EventTranslator do
     end
   end
 
-  defp model_token_totals(_), do: %{}
+  defp model_token_totals(_models, _baseline), do: %{}
+
+  defp model_counts(models, previous, key) do
+    for {model, entry} <- models, is_integer(entry[key]) do
+      prior = Map.get(previous, model)
+      previous_count = is_map(prior) && prior[key]
+      previous_count = if is_integer(previous_count), do: previous_count, else: 0
+      entry[key] - previous_count
+    end
+  end
 
   defp result_token_counters(%{} = usage) do
     %{

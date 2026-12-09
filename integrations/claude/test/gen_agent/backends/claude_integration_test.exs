@@ -16,6 +16,7 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
   use ExUnit.Case, async: true
 
   alias ClaudeWrapper.StreamEvent
+  alias GenAgent.Backends.Claude.EventTranslator
 
   defmodule ClaudeAgent do
     use GenAgent
@@ -34,6 +35,7 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
           :model,
           :system_prompt,
           :permission_mode,
+          :from_pr,
           :json_schema
         ])
 
@@ -83,6 +85,144 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
     end)
 
     name
+  end
+
+  describe "recorded Claude 2.1.340 usage" do
+    test "reports turn totals on fresh, in-process resumed, and reset turns" do
+      fresh = usage_recording("fresh")
+      resumed = usage_recording("resumed")
+      name = start_claude_agent(fn _, opts -> if opts[:resume], do: resumed, else: fresh end)
+
+      assert {:ok, first} = GenAgent.ask(name, "first")
+      assert first.usage.input_tokens == 28_322
+      assert first.usage.output_tokens == 4
+      assert_in_delta first.usage.cost_usd, 0.0056662, 1.0e-10
+
+      assert {:ok, second} = GenAgent.ask(name, "second")
+      assert second.usage.input_tokens == 29_280
+      assert second.usage.output_tokens == 4
+      assert second.usage.cached_input_tokens == 27_462
+      assert second.usage.cache_write_input_tokens == 1816
+      assert second.usage.context_tokens == 29_280
+      assert second.usage.context_window == 1_000_000
+      assert_in_delta second.usage.cost_usd, 0.00064002, 1.0e-10
+      assert second.terminal.data.cost_usd == second.usage.cost_usd
+      assert second.terminal.data.raw["modelUsage"]["claude-haiku-5-5"]["outputTokens"] == 8
+
+      assert :ok = GenAgent.reset_session(name)
+      assert {:ok, reset} = GenAgent.ask(name, "after reset")
+      assert reset.usage == first.usage
+    end
+
+    test "a cold resume uses the native per-result totals" do
+      resumed = usage_recording("resumed")
+      session_id = List.last(resumed).data["session_id"]
+
+      name =
+        start_claude_agent(
+          fn _, opts ->
+            assert opts[:resume] == session_id
+            resumed
+          end,
+          resume: session_id
+        )
+
+      assert {:ok, response} = GenAgent.ask(name, "cold resume")
+      assert response.usage.input_tokens == 29_280
+      assert response.usage.output_tokens == 4
+      assert_in_delta response.usage.cost_usd, 0.00064002, 1.0e-10
+      assert response.terminal.data.cost_usd == response.usage.cost_usd
+    end
+
+    test "a pull request resume falls back to top-level usage, then saves a baseline" do
+      resumed = usage_recording("resumed", native_usage: false)
+      third = usage_recording("third", native_usage: false)
+      session_id = List.last(resumed).data["session_id"]
+
+      name =
+        start_claude_agent(
+          fn
+            "pull request", opts ->
+              assert opts[:from_pr] == "12"
+              resumed
+
+            "known baseline", opts ->
+              assert opts[:resume] == session_id
+              refute Keyword.has_key?(opts, :from_pr)
+              third
+          end,
+          from_pr: "12"
+        )
+
+      assert {:ok, cold} = GenAgent.ask(name, "pull request")
+      assert cold.usage.input_tokens == 29_280
+      assert cold.usage.output_tokens == 4
+      refute Map.has_key?(cold.usage, :cost_usd)
+      refute Map.has_key?(cold.terminal.data, :cost_usd)
+
+      assert {:ok, next} = GenAgent.ask(name, "known baseline")
+      assert next.usage.input_tokens == 79_702
+      assert next.usage.output_tokens == 3
+      assert_in_delta next.usage.cost_usd, 0.01055805, 1.0e-10
+    end
+
+    test "native usage accounts for both the error and the following turn" do
+      name = start_claude_agent(fn turn, _ -> usage_recording(turn) end)
+      assert {:ok, _} = GenAgent.ask(name, "third")
+      assert {:error, reason} = GenAgent.ask(name, "error")
+
+      error = GenAgent.ClaudeErrors.raw(reason)
+      assert error.subtype == "error_max_budget_usd"
+      assert error.usage.input_tokens == 83_255
+      assert error.usage.output_tokens == 71
+      assert_in_delta error.cost_usd, 0.01156542, 1.0e-10
+
+      assert {:ok, next} = GenAgent.ask(name, "after-error")
+      assert next.usage.input_tokens == 133_695
+      assert next.usage.output_tokens == 3
+      assert_in_delta next.usage.cost_usd, 0.1080971, 1.0e-10
+    end
+
+    test "legacy results retain the last successful baseline across an error" do
+      name =
+        start_claude_agent(fn turn, _ -> usage_recording(turn, native_usage: false) end)
+
+      assert {:ok, _} = GenAgent.ask(name, "third")
+      assert {:error, _} = GenAgent.ask(name, "error")
+      assert {:ok, next} = GenAgent.ask(name, "after-error")
+      assert next.usage.input_tokens == 216_950
+      assert next.usage.output_tokens == 74
+      assert_in_delta next.usage.cost_usd, 0.11966252, 1.0e-10
+    end
+
+    test "legacy results within one stream advance the baseline even on errors" do
+      usage =
+        ["third", "error", "after-error"]
+        |> Enum.flat_map(&usage_recording(&1, native_usage: false))
+        |> EventTranslator.translate_stream()
+        |> Enum.filter(&(&1.kind == :usage))
+
+      assert [_, error, next] = usage
+      assert error.data.output_tokens == 71
+      assert next.data.output_tokens == 3
+      assert_in_delta next.data.cost_usd, 0.1080971, 1.0e-10
+    end
+  end
+
+  # The recordings retain assistant and result envelopes from one haiku session.
+  defp usage_recording(turn, opts \\ []) do
+    "../../fixtures/claude/2.1.340/#{turn}.jsonl"
+    |> Path.expand(__DIR__)
+    |> File.stream!()
+    |> Enum.map(fn line ->
+      assert {:ok, event} = StreamEvent.parse(line)
+
+      if Keyword.get(opts, :native_usage, true) do
+        event
+      else
+        %{event | data: Map.delete(event.data, "model_usage_since_last_result")}
+      end
+    end)
   end
 
   describe "round trip through GenAgent.ask/2" do
@@ -167,33 +307,42 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
       assert response.text == "continued"
     end
 
-    test "an early system ID survives an interrupted Claude stream" do
+    test "an interrupted Claude stream retains its session ID and last successful baseline" do
       observer = self()
+      fresh = usage_recording("fresh", native_usage: false)
+      resumed = usage_recording("resumed", native_usage: false)
+      session_id = List.last(fresh).data["session_id"]
 
-      stream_fn = fn prompt, opts ->
-        send(observer, {:claude_call, prompt, Keyword.get(opts, :resume)})
+      stream_fn = fn
+        "first", _opts ->
+          fresh
 
-        if prompt == "hold" do
+        "hold", _opts ->
           Stream.concat(
-            [stream_event("system", %{"session_id" => "interrupted-session"})],
+            [stream_event("system", %{"session_id" => session_id})],
             Stream.map([:wait], fn _ ->
               send(observer, :claude_waiting)
               Process.sleep(30_000)
               stream_event("result", %{"result" => "late"})
             end)
           )
-        else
-          [stream_event("result", %{"result" => "resumed"})]
-        end
+
+        "next", opts ->
+          send(observer, {:claude_resume, opts[:resume]})
+          resumed
       end
 
       name = start_claude_agent(stream_fn)
+      assert {:ok, first} = GenAgent.ask(name, "first")
+      assert first.usage.cost_usd > 0
       assert {:ok, ref} = GenAgent.tell(name, "hold")
       assert_receive :claude_waiting
       assert {:ok, :accepted} = GenAgent.interrupt_request(name, ref)
       assert {:error, :interrupted} = GenAgent.poll(name, ref)
-      assert {:ok, _} = GenAgent.ask(name, "next")
-      assert_receive {:claude_call, "next", "interrupted-session"}
+      assert {:ok, next} = GenAgent.ask(name, "next")
+      assert_receive {:claude_resume, ^session_id}
+      assert next.usage.input_tokens == 29_280
+      assert_in_delta next.usage.cost_usd, 0.00064002, 1.0e-10
     end
 
     test "conflicting raw Claude IDs fail the turn without replacing the first ID" do
