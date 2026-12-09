@@ -151,6 +151,7 @@ defmodule GenAgent.Server do
     Logger.metadata(gen_agent: name, gen_agent_module: module)
     task_supervisor = Keyword.fetch!(opts, :task_supervisor)
     init_opts = Keyword.get(opts, :init_opts, [])
+    resume = Keyword.get(opts, :resume)
     watchdog_ms = Keyword.get(opts, :watchdog_ms, @default_watchdog_ms)
     max_tell_results = Keyword.get(opts, :max_tell_results, @default_max_tell_results)
 
@@ -173,6 +174,7 @@ defmodule GenAgent.Server do
     max_pending_notification_bytes =
       Keyword.get(opts, :max_pending_notification_bytes, @default_max_pending_notification_bytes)
 
+    validate_resume!(resume)
     validate_watchdog!(watchdog_ms)
     validate_pending_limit!(max_tell_results, :max_tell_results)
     validate_pending_limit!(max_tell_result_bytes, :max_tell_result_bytes)
@@ -184,7 +186,7 @@ defmodule GenAgent.Server do
     validate_pending_limit!(max_pending_notification_bytes, :max_pending_notification_bytes)
 
     with {:ok, backend_opts, agent_state} <- initialize_agent(module, init_opts),
-         {:ok, backend_session} <- initialize_backend(backend, backend_opts) do
+         {:ok, backend_session} <- initialize_backend(backend, backend_opts, resume) do
       data = %Data{
         name: name,
         registered:
@@ -221,11 +223,21 @@ defmodule GenAgent.Server do
     end
   end
 
-  defp initialize_backend(backend, opts) do
-    case backend.start_session(opts) do
+  defp initialize_backend(backend, opts, resume) do
+    case open_backend_session(backend, opts, resume) do
       {:ok, session} -> {:ok, session}
       {:error, reason} -> {:error, {:backend_start_failed, reason}}
       other -> {:error, {:backend_start_failed, other}}
+    end
+  end
+
+  defp open_backend_session(backend, opts, nil), do: backend.start_session(opts)
+
+  defp open_backend_session(backend, opts, session_id) do
+    if Code.ensure_loaded?(backend) and function_exported?(backend, :resume_session, 2) do
+      backend.resume_session(session_id, opts)
+    else
+      {:error, {:resume_unsupported, backend}}
     end
   end
 
@@ -1654,6 +1666,13 @@ defmodule GenAgent.Server do
 
   defp validate_capture_limit!(value, name) do
     raise ArgumentError, "#{name} must be a positive integer, got: #{inspect(value)}"
+  end
+
+  defp validate_resume!(nil), do: :ok
+  defp validate_resume!(id) when is_binary(id) and byte_size(id) > 0, do: :ok
+
+  defp validate_resume!(_value) do
+    raise ArgumentError, ":resume must be nil or a non-empty binary"
   end
 
   defp validate_watchdog!(:infinity), do: :ok

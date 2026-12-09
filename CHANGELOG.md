@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### ⚠ BREAKING CHANGES
+
+* **core:** the top-level `:resume` start option is reserved by GenAgent and is no longer forwarded to `init_agent/1` or `start_session/1`. Rename any agent-specific option that used this key.
+
 ### Features
+
+* **core:** add a portable `:resume` option to `GenAgent.start_agent/2` for continuing a stored backend session.
 
 * **core:** add `GenAgent.Client.notify/2` for best-effort notification to a captured local PID, rejecting an already dead PID without Registry lookup or replacement delivery.
 

@@ -121,8 +121,8 @@ defmodule GenAgent.Backend do
   @doc """
   Resume a previously-persisted session by id.
 
-  Optional. Reserved for reattaching to a session across restarts.
-  GenAgent does not currently call this callback or persist sessions.
+  Optional. Called during agent startup when `GenAgent.start_agent/2` receives
+  a session ID in `:resume`. The host is responsible for storing that ID.
   """
   @callback resume_session(session_id :: String.t(), opts :: keyword()) ::
               {:ok, session()} | {:error, term()}

@@ -713,6 +713,13 @@ defmodule GenAgent do
     * `:name` -- the name the agent will register under in `GenAgent.Registry`.
     * `:backend` -- the backend module implementing `GenAgent.Backend`.
 
+  Set `:resume` to a stored backend session ID to continue that conversation
+  from the first turn. The backend must implement
+  `c:GenAgent.Backend.resume_session/2`, otherwise startup returns
+  `{:error, {:backend_start_failed, {:resume_unsupported, backend}}}`.
+  The value must be a non-empty binary or `nil`. Omitting `:resume` or
+  passing `nil` uses normal backend startup.
+
   Event evidence is bounded by `:max_events_per_turn` (default `1_000`)
   and `:max_event_bytes_per_turn` (default `1_048_576`), measured as the
   sum of `:erlang.external_size/1` for retained `GenAgent.Event` values.
@@ -755,13 +762,13 @@ defmodule GenAgent do
   can block the owning supervisor indefinitely. An explicit `nil` uses the
   default.
 
-  Invalid values for the watchdog and the capture and pending limits make
+  Invalid values for `:resume`, the watchdog, and the capture and pending limits make
   `start_agent/2` return `{:error, {:init_failed, :error, ArgumentError}}`.
   An invalid `:shutdown` raises `ArgumentError` while building the child spec.
   A missing `:name` or `:backend` raises `KeyError` in the caller.
   An explicit `nil` for a limit is treated as unset and uses the default.
 
-  The reserved keys `:name`, `:backend`, `:watchdog_ms`, `:shutdown`,
+  The reserved keys `:name`, `:backend`, `:resume`, `:watchdog_ms`, `:shutdown`,
   `:max_tell_results`, `:max_tell_result_bytes`, `:max_events_per_turn`,
   `:max_event_bytes_per_turn`, `:max_pending_prompts`,
   `:max_pending_prompt_bytes`, `:max_pending_notifications`, and
@@ -822,6 +829,7 @@ defmodule GenAgent do
       Keyword.split(opts, [
         :name,
         :backend,
+        :resume,
         :watchdog_ms,
         :shutdown,
         :max_tell_results,
@@ -844,6 +852,7 @@ defmodule GenAgent do
         register: via(name)
       ]
       |> maybe_put(:shutdown, Keyword.get(server_opts, :shutdown))
+      |> maybe_put(:resume, Keyword.get(server_opts, :resume))
       |> maybe_put(:watchdog_ms, Keyword.get(server_opts, :watchdog_ms))
       |> maybe_put(:max_tell_results, Keyword.get(server_opts, :max_tell_results))
       |> maybe_put(:max_tell_result_bytes, Keyword.get(server_opts, :max_tell_result_bytes))
