@@ -48,11 +48,12 @@ defmodule GenAgent.Backends.Claude do
   `prompt/3` also checkpoints a raw `system` or terminal ID as soon as it
   arrives, so failed and interrupted turns can resume. Subsequent
   turns pass that id through Claude's `--resume` flag, without forwarding
-  the first turn's `:session_id` or `:continue_session` options.
+  the first turn's `:session_id`, `:continue_session`, or `:from_pr` options. A completed
+  result also stores session usage totals for calculating the next turn's usage.
 
   `reset_session/1` (called by `GenAgent.reset_session/2` while the agent is
-  idle) clears the captured id and drops `:session_id`, `:continue_session`
-  and `:resume` from the session options, so the next turn starts a new
+  idle) clears the captured id and usage baseline and drops `:session_id`, `:continue_session`,
+  `:from_pr`, and `:resume` from the session options, so the next turn starts a new
   Claude conversation. Earlier conversations remain in Claude's own history.
 
   `terminate_session/1` has no native process to close. GenAgent cancels
@@ -73,13 +74,15 @@ defmodule GenAgent.Backends.Claude do
   defstruct [
     :opts,
     :stream_fn,
-    session_id: nil
+    session_id: nil,
+    usage_baseline: nil
   ]
 
   @type t :: %__MODULE__{
           opts: keyword(),
           stream_fn: (String.t(), keyword() -> Enumerable.t()),
-          session_id: String.t() | nil
+          session_id: String.t() | nil,
+          usage_baseline: map() | nil
         }
 
   @impl GenAgent.Backend
@@ -128,10 +131,13 @@ defmodule GenAgent.Backends.Claude do
   defp do_prompt(session, prompt, checkpoint) do
     call_opts = merge_resume(session.opts, session.session_id)
 
+    resumed? = Enum.any?([:resume, :continue_session, :from_pr], &Keyword.get(call_opts, &1))
+    baseline = if resumed?, do: session.usage_baseline, else: :fresh
+
     stream =
       session.stream_fn.(prompt, call_opts)
       |> Stream.each(&checkpoint_raw(&1, checkpoint))
-      |> EventTranslator.translate_stream()
+      |> EventTranslator.translate_stream(usage_baseline: baseline)
 
     {:ok, stream, session}
   rescue
@@ -144,23 +150,30 @@ defmodule GenAgent.Backends.Claude do
   end
 
   @impl GenAgent.Backend
-  def update_session(%__MODULE__{} = session, %{session_id: sid}) when is_binary(sid) do
-    %{session | session_id: sid}
+  def update_session(%__MODULE__{} = session, %{session_id: sid, raw: %{} = raw})
+      when is_binary(sid) do
+    %{session | session_id: sid, usage_baseline: EventTranslator.usage_total(raw)}
   end
+
+  def update_session(%__MODULE__{} = session, %{session_id: sid}) when is_binary(sid),
+    do: checkpoint_session(session, sid)
 
   def update_session(%__MODULE__{} = session, _data), do: session
 
   if {:checkpoint_session, 2} in GenAgent.Backend.behaviour_info(:callbacks),
     do: @impl(GenAgent.Backend)
 
-  def checkpoint_session(%__MODULE__{} = session, sid), do: %{session | session_id: sid}
+  def checkpoint_session(%__MODULE__{session_id: sid} = session, sid), do: session
+
+  def checkpoint_session(%__MODULE__{} = session, sid),
+    do: %{session | session_id: sid, usage_baseline: nil}
 
   if {:reset_session, 1} in GenAgent.Backend.behaviour_info(:callbacks),
     do: @impl(GenAgent.Backend)
 
   def reset_session(%__MODULE__{} = session) do
-    opts = Keyword.drop(session.opts, [:session_id, :continue_session, :resume])
-    {:ok, %{session | session_id: nil, opts: opts}}
+    opts = Keyword.drop(session.opts, [:session_id, :continue_session, :from_pr, :resume])
+    {:ok, %{session | session_id: nil, usage_baseline: nil, opts: opts}}
   end
 
   @impl GenAgent.Backend
@@ -524,7 +537,7 @@ defmodule GenAgent.Backends.Claude do
 
   defp merge_resume(opts, session_id) do
     opts
-    |> Keyword.drop([:session_id, :continue_session])
+    |> Keyword.drop([:session_id, :continue_session, :from_pr])
     |> Keyword.put(:resume, session_id)
   end
 

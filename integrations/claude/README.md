@@ -230,7 +230,7 @@ version.
 - `:resume` -- Claude-specific backend option for resuming on the first turn.
   Use the portable `GenAgent.start_agent/2` option on supported core releases. See
   [Resuming after an agent restart](#resuming-after-an-agent-restart).
-- `:session_id`, `:continue_session` -- applied to the first turn only.
+- `:session_id`, `:continue_session`, `:from_pr` -- applied to the first turn only.
 
 **Streaming:**
 - `:include_partial_messages` -- streams text deltas as they arrive.
@@ -385,12 +385,16 @@ so one turn's events mix both key types.
   `"content"` is a string or a list of content blocks. `"is_error"` is
   present only when the CLI includes it.
 - `:usage` -- `%{input_tokens: integer, cached_input_tokens: integer, cache_write_input_tokens: integer, output_tokens: integer, reasoning_output_tokens: integer, context_tokens: integer, context_window: integer, cost_usd: number}`.
-  Turn totals sum the token counters across the result's `modelUsage` entries,
-  including subagent calls. Results without per-model counters use the
-  terminal `usage` counters. The input total includes cache reads and writes
-  and requires the uncached input count. Cache counts and reasoning tokens
-  are reported as subsets when available. A result that reports only cost
-  can emit `%{cost_usd: number}`.
+  Turn totals sum the token counters and costs across the result's
+  `model_usage_since_last_result` entries, including subagent calls. For
+  results without that field, the backend uses cumulative `modelUsage` and
+  session cost directly on a fresh turn, or subtracts the previous session
+  totals on resume. When per-model token totals are unavailable or the
+  baseline is invalid, the backend uses the terminal `usage` counters.
+  The input total includes cache reads and writes and requires the uncached
+  input count. Cache counts and reasoning tokens are reported as subsets
+  when available. See [Migrating usage accounting](#migrating-usage-accounting)
+  for when cost is omitted.
   `:context_tokens` is the prompt size of the turn's last top-level model call
   (input plus cache read plus cache creation tokens), the current conversation
   size; subagent calls are not counted. `:context_window` is that model's
@@ -455,3 +459,21 @@ checkouts continue to use the local core path.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Migrating usage accounting
+
+Normalized `:usage` and `:result` events report the turn's cost when it can
+be determined. The original CLI session totals are available in the result's
+`:raw` payload. Cost is omitted in these cases:
+
+- The CLI supplies `model_usage_since_last_result` with no model entries or
+  without a numeric `costUSD` for every model.
+- A fresh result lacks both native per-result usage and a session cost.
+- A resumed result lacks native per-result usage and either the current or
+  previous session cost is unavailable, or a tracked counter or cost fell
+  below the previous totals. This includes cold resumes without native usage.
+
+For legacy results, core saves cumulative totals from successful turns.
+A failure or interruption in the same session keeps that baseline. If the
+CLI adds usage from a failed or interrupted turn to the session totals,
+the next legacy delta can include that usage.
