@@ -31,6 +31,15 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.10.1](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.10.0...gen_agent_codex-v0.10.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **codex:** allow codex_wrapper through 0.12.x for history readers ([bb8becf](https://github.com/genagent/gen_agent/commit/bb8becffec2528b3e798a24de612364be29b4088))
+* **codex:** classify the resume prefix before draining inherited stderr ([47ef9fe](https://github.com/genagent/gen_agent/commit/47ef9fe578f3d009029d2988c7126032478d076d))
+* **codex:** preserve full resume stderr when head reads ahead ([1d5d909](https://github.com/genagent/gen_agent/commit/1d5d9090a631224d5e8aebfde1d3dba411fabc3f))
+
 ## [0.10.0](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.9.0...gen_agent_codex-v0.10.0) (2026-12-09)
 
 
