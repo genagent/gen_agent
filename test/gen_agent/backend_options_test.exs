@@ -8,6 +8,8 @@ defmodule GenAgent.BackendOptionsTest do
       [
         name: spec(:string),
         count: spec(:integer),
+        env: Map.merge(spec(:map), %{sensitive: true, secret: true}),
+        directory: Map.merge(spec(:string), %{sensitive: true, secret: false}),
         budget: spec(:number),
         flag: spec(:boolean),
         mode: spec(:atom, [:fast, :slow]),
@@ -31,6 +33,12 @@ defmodule GenAgent.BackendOptionsTest do
 
   defmodule Checked do
     def options_schema, do: Described.options_schema()
+    def check_options(env: value), do: {:error, {:invalid_option, :env, value}}
+    def check_options(directory: value), do: {:error, {:invalid_option, :directory, value}}
+
+    def check_options(meta: value),
+      do: {:error, {:invalid_options, [{:env, value}, :malformed]}}
+
     def check_options(opts), do: if(opts[:count] == 0, do: {:error, :zero}, else: :ok)
   end
 
@@ -72,6 +80,41 @@ defmodule GenAgent.BackendOptionsTest do
       assert Backend.validate_options(Described, opts) == :ok
       assert Backend.validate_options(Described, budget: 2, limit: 3) == :ok
       assert Backend.validate_options(Described, []) == :ok
+    end
+
+    test "omits only secret option values from schema errors" do
+      assert Backend.validate_options(Described, env: %{"TOKEN" => "example"}) == :ok
+
+      for value <- ["TOKEN=example", nil] do
+        assert Backend.validate_options(Described, env: value) ==
+                 {:error, {:invalid_option, :env, :invalid}}
+      end
+
+      assert Backend.validate_options(Described, directory: 42) ==
+               {:error, {:invalid_option, :directory, 42}}
+    end
+
+    test "redacts secret values in backend callback errors" do
+      assert Backend.validate_options(Checked, env: "example") ==
+               {:error, {:invalid_option, :env, :invalid}}
+
+      assert Backend.validate_options(Checked, directory: 42) ==
+               {:error, {:invalid_option, :directory, 42}}
+
+      assert Backend.validate_options(Checked, meta: "example") ==
+               {:error, {:invalid_options, [{:env, :invalid}, :malformed]}}
+    end
+
+    test "redacts secret entries in malformed option lists" do
+      for backend <- [Described, Checked] do
+        opts = [{:env, "example"}, :malformed, {:directory, "/work"}, {:env, "other"}]
+        redacted = [{:env, :invalid}, :malformed, {:directory, "/work"}, {:env, :invalid}]
+
+        assert Backend.validate_options(backend, opts) == {:error, {:invalid_options, redacted}}
+
+        assert Backend.validate_options(backend, [{:env, "example"} | :tail]) ==
+                 {:error, {:invalid_options, [{:env, :invalid} | :tail]}}
+      end
     end
 
     test "accepts nil only for nullable options" do
