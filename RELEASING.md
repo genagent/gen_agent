@@ -48,6 +48,11 @@ compatible core, as with core 0.9 and all five siblings resolving core 0.8.
 Before publishing any sibling version that requires the new core, publish every
 sibling compatibility range needed to admit it, or coordinate their releases so
 no CI-gated intermediate published set is incoherent.
+
+A `fix(adapters): admit core 0.X` pull request that widens the siblings'
+ranges must also update `scripts/minimum-core-check.sh`, which spells out the
+full range string twice: in the `grep -Fq` check and in the Perl rewrite.
+Otherwise the minimum Hex core CI jobs exit 1 without a message.
 The default published-consumer gate pins the
 latest stable release of each of the five siblings and lets Hex select the newest
 core compatible with that set. It may therefore still resolve an earlier core
@@ -111,7 +116,20 @@ The publishing workflow needs a `HEX_API_KEY` that can publish all six
 packages. `RELEASE_PLEASE_TOKEN`, when configured, lets release PRs trigger
 their normal CI checks; without it, GitHub's workflow token creates the PRs
 but GitHub suppresses those PR events. Review their diffs and verify main CI
-before merging in that case.
+before merging in that case. Closing and reopening a release PR from your own
+account starts its checks.
+
+When several release PRs are merged one after another:
+
+- Each one edits adjacent lines of `.release-please-manifest.json`, so after
+  the first merges, the next conflicts. Merge `main` into that release branch,
+  keep every merged version plus the branch's own bump, and check that the
+  file still parses (`jq . .release-please-manifest.json`).
+- The release workflow runs Release Please only when CI passed on the commit
+  that is still the head of `main` (its "Match successful CI to current main"
+  step). The release runs for earlier heads therefore skip it, which is not a
+  failure. The run for the final head tags and publishes every merged release
+  together. Check the tags, then run `scripts/consumer-check.sh --manifest`.
 
 For a manual publish of a tagged component, check out the tag and run
 `scripts/publish-package.sh <directory>` with `HEX_API_KEY` set. The script
