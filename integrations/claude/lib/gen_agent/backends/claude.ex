@@ -34,8 +34,8 @@ defmodule GenAgent.Backends.Claude do
   ## Session continuation
 
   Pass `resume: id` to `GenAgent.start_agent/2` to continue a stored Claude
-  conversation on the first turn. This option is portable across backends
-  that support resuming sessions.
+  conversation on the first turn. This portable option requires the first
+  `gen_agent` core release after 0.12.0.
 
   When the terminal `:result` event arrives, `update_session/2` captures `session_id`
   from the event data and stores it on the session struct. Under GenAgent,
