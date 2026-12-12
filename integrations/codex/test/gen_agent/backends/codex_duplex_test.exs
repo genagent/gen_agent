@@ -255,6 +255,41 @@ defmodule GenAgent.Backends.CodexDuplexTest do
     eventually(fn -> live_pids(context.dir) == [new_os_pid] end)
   end
 
+  test "the settle window survives repeated one-second watchdogs", context do
+    name = start_agent(context, watchdog_ms: 1_000)
+    task = Task.async(fn -> GenAgent.ask(name, "never settle") end)
+    assert_receive {:stream_event, :text, %{text: "waiting"}, _}, 5_000
+    assert_received {:duplex_started, old_pid, _}
+    assert [old_os_pid] = pids(context.dir)
+    old_thread = "thread-#{old_os_pid}"
+
+    GenAgent.interrupt(name)
+    assert {:error, :interrupted} = Task.await(task)
+
+    for _ <- 1..2 do
+      assert {:error, :timeout} = GenAgent.ask(name, "hello")
+      assert Process.alive?(old_pid)
+    end
+
+    result =
+      Enum.reduce_while(1..12, nil, fn _, _ ->
+        case GenAgent.ask(name, "resume") do
+          {:error, :timeout} -> {:cont, nil}
+          {:error, %{raw: {:timeout, :duplex_settling}}} -> {:cont, nil}
+          result -> {:halt, result}
+        end
+      end)
+
+    assert {:ok, %{session_id: ^old_thread}} = result
+    assert_receive {:duplex_started, new_pid, opts}
+    assert new_pid != old_pid
+    refute Process.alive?(old_pid)
+    assert opts[:thread_id] == old_thread
+    assert_resume(context.dir, old_thread)
+    assert [^old_os_pid, new_os_pid] = pids(context.dir)
+    eventually(fn -> live_pids(context.dir) == [new_os_pid] end)
+  end
+
   test "does not attribute a stale unscoped error to the replacement turn", context do
     name = start_agent(context)
     task = Task.async(fn -> GenAgent.ask(name, "wait") end)

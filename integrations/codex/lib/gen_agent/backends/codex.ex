@@ -53,8 +53,9 @@ defmodule GenAgent.Backends.Codex do
   Pass `mode: :duplex` to use `codex app-server` with codex_wrapper 0.13
   or later. The agent owns one app-server session, started on its first
   prompt. An interrupted turn has up to 10 seconds to settle before the
-  next prompt fails and recycles the process. A turn-start response
-  timeout also recycles the process. After an exit or recycle, the next
+  next prompt fails and recycles the process. The holder keeps this
+  deadline across prompt watchdog timeouts and recycles an overdue
+  process at checkout. A turn-start response timeout also recycles the process. After an exit or recycle, the next
   prompt resumes the checkpointed thread. Reset closes the process and
   clears the thread, and agent exit closes it.
 
