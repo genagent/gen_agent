@@ -8,10 +8,18 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
 
   @compile {:no_warn_undefined, Error}
 
-  @tool_types %{
+  # todoList and error are accepted for compatibility with producers that
+  # send them as items. Current v2 schema has no corresponding item variants.
+  @item_types %{
+    "agentMessage" => "agent_message",
     "commandExecution" => "command_execution",
     "fileChange" => "file_change",
-    "mcpToolCall" => "mcp_tool_call"
+    "mcpToolCall" => "mcp_tool_call",
+    "webSearch" => "web_search",
+    "collabAgentToolCall" => "collab_tool_call",
+    "reasoning" => "reasoning",
+    "todoList" => "todo_list",
+    "error" => "error"
   }
 
   @usage_fields %{
@@ -25,8 +33,9 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
   def translate(events, thread_id, model, session) do
     initial = %{
       text: %{},
+      delta_order: [],
       completed: MapSet.new(),
-      usage: %{},
+      usage: nil,
       error: nil,
       model: model,
       last_text: nil
@@ -46,7 +55,7 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
   end
 
   defp translate_event(
-         {:notification, "item/agentMessage/delta", %{"itemId" => id, "delta" => text} = raw},
+         {:notification, "item/agentMessage/delta", %{"itemId" => id, "delta" => text}},
          state,
          _session
        )
@@ -55,15 +64,14 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
       {[], state}
     else
       previous = Map.get(state.text, id)
-      event = Event.new(:text, %{text: text, message_boundary: is_nil(previous), raw: raw})
-      message = (previous || "") <> text
-      {[event], %{state | text: Map.put(state.text, id, message), last_text: message}}
+      order = if is_nil(previous), do: [id | state.delta_order], else: state.delta_order
+      {[], %{state | text: Map.put(state.text, id, (previous || "") <> text), delta_order: order}}
     end
   end
 
   defp translate_event({:notification, "item/started", %{"item" => item}}, state, _session)
        when is_map(item) do
-    {translate_tool(item, &EventTranslator.tool_use_events/1), state}
+    {translate_item(item, &EventTranslator.tool_use_events/1), state}
   end
 
   defp translate_event({:notification, "item/completed", %{"item" => item}}, state, _session)
@@ -97,7 +105,14 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
         _, acc -> {[], acc}
       end)
 
-    data = %{session_id: result.thread_id, usage_total: state.usage, raw: result.turn}
+    pending_text =
+      for id <- Enum.reverse(state.delta_order), text = state.text[id], do: text
+
+    pending_events =
+      Enum.map(pending_text, &Event.new(:text, %{text: &1, message_boundary: true}))
+
+    data = %{session_id: result.thread_id, raw: result.turn}
+    data = if state.usage, do: Map.put(data, :usage_total, state.usage), else: data
 
     data =
       cond do
@@ -113,11 +128,16 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
 
     data =
       if session.response_text == :final_message,
-        do: Map.put(data, :text, state.last_text || result.final_response || ""),
+        do:
+          Map.put(
+            data,
+            :text,
+            List.last(pending_text) || state.last_text || result.final_response || ""
+          ),
         else: data
 
-    usage = EventTranslator.usage_events(state.usage, session.usage_total)
-    {items ++ usage ++ [Event.new(:result, data)], state}
+    usage = EventTranslator.usage_events(state.usage || %{}, session.usage_total)
+    {items ++ pending_events ++ usage ++ [Event.new(:result, data)], state}
   end
 
   defp translate_event(%{__struct__: TurnResult} = result, state, _session) do
@@ -140,50 +160,33 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
     if MapSet.member?(state.completed, id) do
       {[], state}
     else
-      {events, text} = translate_completed_item(item, Map.pop(state.text, id))
-
-      last_text =
+      {events, last_text} =
         case item do
-          %{"type" => "agentMessage", "text" => message} when is_binary(message) -> message
-          _ -> state.last_text
+          %{"type" => "agentMessage", "text" => text} when is_binary(text) ->
+            {translate_item(item, &EventTranslator.translate_item/1), text}
+
+          _ ->
+            {translate_item(item, &EventTranslator.translate_item/1), state.last_text}
         end
 
       {events,
-       %{state | text: text, completed: MapSet.put(state.completed, id), last_text: last_text}}
+       %{
+         state
+         | text: Map.delete(state.text, id),
+           completed: MapSet.put(state.completed, id),
+           last_text: last_text
+       }}
     end
   end
 
-  defp translate_completed_item(
-         %{"type" => "agentMessage", "text" => text} = item,
-         {previous, messages}
-       )
-       when is_binary(text) do
-    events =
-      cond do
-        is_nil(previous) ->
-          item
-          |> Map.put("type", "agent_message")
-          |> EventTranslator.translate_item()
-          |> with_raw(item)
+  defp translate_item(item, translate) do
+    case Map.fetch(@item_types, item["type"]) do
+      {:ok, type} ->
+        payload = Map.new(item, fn {key, value} -> {Macro.underscore(key), value} end)
+        payload |> Map.put("type", type) |> translate.() |> with_raw(item)
 
-        String.starts_with?(text, previous) and text != previous ->
-          suffix = binary_part(text, byte_size(previous), byte_size(text) - byte_size(previous))
-          [Event.new(:text, %{text: suffix, raw: item})]
-
-        true ->
-          []
-      end
-
-    {events, messages}
-  end
-
-  defp translate_completed_item(item, {_previous, messages}),
-    do: {translate_tool(item, &EventTranslator.translate_item/1), messages}
-
-  defp translate_tool(item, translate) do
-    case Map.fetch(@tool_types, item["type"]) do
-      {:ok, type} -> item |> Map.put("type", type) |> translate.() |> with_raw(item)
-      :error -> []
+      :error ->
+        []
     end
   end
 

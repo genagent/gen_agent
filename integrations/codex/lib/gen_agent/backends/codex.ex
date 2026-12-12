@@ -50,29 +50,39 @@ defmodule GenAgent.Backends.Codex do
 
   ## Duplex mode
 
-  Pass `mode: :duplex` to
-  use `codex app-server` with codex_wrapper 0.13 or later. The agent owns
-  one app-server session, started on its first prompt. An interrupted turn
-  has up to 10 seconds to settle before the next prompt fails. If the
-  process exits, the next prompt resumes the checkpointed thread. Reset
-  closes the process and clears the thread, and agent exit closes it.
+  Pass `mode: :duplex` to use `codex app-server` with codex_wrapper 0.13
+  or later. The agent owns one app-server session, started on its first
+  prompt. An interrupted turn has up to 10 seconds to settle before the
+  next prompt fails and recycles the process. A turn-start response
+  timeout also recycles the process. After an exit or recycle, the next
+  prompt resumes the checkpointed thread. Reset closes the process and
+  clears the thread, and agent exit closes it.
 
   The wrapper declines approval requests by default. Set
-  `approval_policy: :never` to prevent requests. Duplex mode treats an
-  `error` notification without a turn ID as part of the accepted turn
-  when it references that turn's thread.
+  `approval_policy: :never` to prevent requests. Duplex mode uses a
+  same-thread `error` notification without a turn ID as a failure fallback
+  after acceptance. The first accepted turn after an interrupt uses
+  turn-scoped error notifications because delayed errors can belong to
+  the interrupted turn.
 
-  Duplex rejects `:runner`, `:timeout`, `:idle_timeout_ms`, `:exec_fn`,
-  `:full_auto`, `:dangerously_bypass_approvals_and_sandbox`,
-  `:skip_git_repo_check`, `:ignore_user_config`, `:profile`, `:verbose`,
-  `:cd`, `:add_dirs`, `:search`, and `:ephemeral` with
-  `{:error, {:conflicting_options, [:mode, key]}}` when enabled. Use
-  GenAgent's watchdog for turn deadlines. Configuration overrides and
-  enabled or disabled features are set at app-server startup.
-  The test-only `:duplex_start_fn` accepts a 1-arity function and requires
-  duplex mode. The default mode is `:per_turn`.
+  Tool events use snake_case for top-level payload keys and keep the
+  original app-server item under `:raw`. A turn with no token usage
+  notification keeps the previous usage baseline.
 
   ## Options accepted by `start_session/1`
+
+  Duplex mode always uses the wrapper's duplex adapter. Streaming runner
+  settings in the application's `:codex_wrapper` configuration apply
+  to per-turn mode. Duplex rejects `:runner`, `:timeout`,
+  `:idle_timeout_ms`, `:exec_fn`, `:skip_git_repo_check`, `:full_auto`,
+  `:dangerously_bypass_approvals_and_sandbox`, `:ignore_user_config`,
+  `:profile`, `:verbose`, `:cd`, `:add_dirs`, `:search`, and `:ephemeral`
+  with `{:error, {:conflicting_options, [:mode, key]}}` when enabled.
+  Use GenAgent's watchdog for turn deadlines. Configuration overrides
+  and feature flags are set at app-server startup.
+
+  The default mode is `:per_turn`. The test-only `:duplex_start_fn`
+  accepts a 1-arity function and requires duplex mode.
 
   Config-level (forwarded to `CodexWrapper.Config.new/1`):
 
@@ -140,8 +150,9 @@ defmodule GenAgent.Backends.Codex do
 
     * The option changes `Response.text`. Message events still reach
       `handle_stream_event/2` and are retained in `Response.events`.
-      Duplex mode can emit multiple `:text` events for one message as
-      deltas arrive. Core versions that expose `Response.final_message`
+      Duplex mode buffers deltas so the completed item's text takes
+      precedence. It emits buffered text at turn completion for an item
+      that only produced deltas. Core versions that expose `Response.final_message`
       derive it from the same terminal text.
     * The last message wins even when its text is empty: an empty final
       `agent_message` yields `""`.
@@ -434,17 +445,17 @@ defmodule GenAgent.Backends.Codex do
     ]
 
     with {:ok, input, params} <- duplex_turn(prompt, opts, session.config),
-         {:ok, pid} <- Duplex.checkout(holder, start_opts, self()),
+         {:ok, pid, interrupted?} <- Duplex.checkout(holder, start_opts, self()),
          %{"thread" => %{"id" => thread_id}} = thread <- DuplexSession.thread(pid),
          :ok <- checkpoint.(thread_id) do
       stream =
-        pid
-        |> Duplex.stream(input, params, thread_id, checkpoint)
+        holder
+        |> Duplex.stream({pid, interrupted?}, input, params, thread_id, checkpoint)
         |> DuplexEventTranslator.translate(thread_id, thread["model"], session)
 
       {:ok, stream, %{session | thread_id: thread_id}}
     else
-      {:error, reason} -> {:error, backend_error(reason)}
+      {:error, reason} -> {:error, EventTranslator.backend_error(reason)}
     end
   catch
     :exit, _reason -> {:error, backend_error({:duplex_closed, :session_down})}

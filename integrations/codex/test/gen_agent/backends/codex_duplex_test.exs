@@ -137,15 +137,47 @@ defmodule GenAgent.Backends.CodexDuplexTest do
     assert first.usage.input_tokens == 10
     assert first.usage.output_tokens == 5
     assert_receive {:stream_event, :session, %{session_id: _}, _}
-    assert_receive {:stream_event, :text, %{text: "pid="}, _}
+    response_text = "pid=#{os_pid} turn=1"
+    assert_receive {:stream_event, :text, %{text: ^response_text}, _}
+
+    for {id, type, raw_type} <- [
+          {"command", "command_execution", "commandExecution"},
+          {"file", "file_change", "fileChange"},
+          {"mcp", "mcp_tool_call", "mcpToolCall"},
+          {"search", "web_search", "webSearch"},
+          {"collab", "collab_tool_call", "collabAgentToolCall"}
+        ] do
+      assert_receive {:stream_event, :tool_use,
+                      %{"id" => ^id, "type" => ^type, raw: %{"type" => ^raw_type}}, _}
+    end
+
+    assert_receive {:stream_event, :tool_result,
+                    %{
+                      "id" => "command",
+                      "exit_code" => 0,
+                      "aggregated_output" => "hi",
+                      "duration_ms" => 5,
+                      raw: %{"exitCode" => 0, "aggregatedOutput" => "hi"}
+                    }, _}
+
+    assert_receive {:stream_event, :tool_result, %{"id" => "file", "type" => "file_change"}, _}
+    assert_receive {:stream_event, :tool_result, %{"id" => "mcp", "type" => "mcp_tool_call"}, _}
+    assert_receive {:stream_event, :tool_result, %{"id" => "search", "type" => "web_search"}, _}
+
+    assert_receive {:stream_event, :tool_result,
+                    %{
+                      "id" => "collab",
+                      "type" => "collab_tool_call",
+                      "receiver_thread_ids" => ["other"]
+                    }, _}
 
     for {id, type} <- [
-          {"command", "commandExecution"},
-          {"file", "fileChange"},
-          {"mcp", "mcpToolCall"}
+          {"reasoning", "reasoning"},
+          {"todos", "todo_list"},
+          {"error-item", "error"}
         ] do
-      assert_receive {:stream_event, :tool_use, %{"id" => ^id, raw: %{"type" => ^type}}, _}
-      assert_receive {:stream_event, :tool_result, %{"id" => ^id, raw: %{"type" => ^type}}, _}
+      assert_receive {:stream_event, :tool_result, %{"id" => ^id, "type" => ^type, raw: %{}}, _}
+      refute_received {:stream_event, :tool_use, %{"id" => ^id}, _}
     end
 
     assert {:ok, second} = GenAgent.ask(name, "again")
@@ -200,6 +232,42 @@ defmodule GenAgent.Backends.CodexDuplexTest do
     assert Enum.any?(requests(context.dir), &(&1["method"] == "turn/interrupt"))
   end
 
+  test "recycles an app-server whose interrupted turn never settles", context do
+    name = start_agent(context)
+    task = Task.async(fn -> GenAgent.ask(name, "ignore interrupt") end)
+    assert_receive {:stream_event, :text, %{text: "waiting"}, _}, 5_000
+    assert_received {:duplex_started, old_pid, _}
+    assert [old_os_pid] = pids(context.dir)
+    old_thread = "thread-#{old_os_pid}"
+
+    GenAgent.interrupt(name)
+    assert {:error, :interrupted} = Task.await(task)
+    assert {:error, %{raw: {:timeout, :duplex_settling}}} = GenAgent.ask(name, "hello", 15_000)
+    refute Process.alive?(old_pid)
+
+    assert {:ok, reply} = GenAgent.ask(name, "resume")
+    assert_receive {:duplex_started, new_pid, opts}
+    assert old_pid != new_pid
+    assert opts[:thread_id] == old_thread
+    assert reply.session_id == old_thread
+    assert_resume(context.dir, old_thread)
+    assert [^old_os_pid, new_os_pid] = pids(context.dir)
+    eventually(fn -> live_pids(context.dir) == [new_os_pid] end)
+  end
+
+  test "does not attribute a stale unscoped error to the replacement turn", context do
+    name = start_agent(context)
+    task = Task.async(fn -> GenAgent.ask(name, "wait") end)
+    assert_receive {:stream_event, :text, %{text: "waiting"}, _}, 5_000
+
+    GenAgent.interrupt(name)
+    assert {:error, :interrupted} = Task.await(task)
+    assert {:error, %{raw: {:turn_failed, :failed}}} = GenAgent.ask(name, "fail after interrupt")
+
+    assert {:error, %{kind: :turn_failed, message: "fixture failure"}} =
+             GenAgent.ask(name, "fail")
+  end
+
   test "interrupts while turn/start is awaiting its reply", context do
     name = start_agent(context)
     task = Task.async(fn -> GenAgent.ask(name, "wait for acceptance") end)
@@ -229,7 +297,7 @@ defmodule GenAgent.Backends.CodexDuplexTest do
 
     File.write!(Path.join(context.dir, "finish"), "\n")
     assert {:ok, reply} = Task.await(task)
-    assert reply.text == "waiting"
+    assert reply.text == "finished"
   end
 
   test "resumes the checkpointed thread when the wrapper dies between turns", context do
@@ -249,6 +317,48 @@ defmodule GenAgent.Backends.CodexDuplexTest do
     assert second.text == "pid=#{new} turn=1"
     assert_resume(context.dir, first.session_id)
     eventually(fn -> live_pids(context.dir) == [new] end)
+  end
+
+  test "a missing resume target is classified and cleared before the next ask", context do
+    File.write!(Path.join(context.dir, "missing_resume"), "")
+    id = "019a0000-0000-7000-8000-000000000000"
+    name = start_agent(context, resume: id)
+
+    assert {:error, %{kind: :session_not_found, raw: %{session_id: ^id}}} =
+             GenAgent.ask(name, "missing")
+
+    assert_resume(context.dir, id)
+    assert {:ok, reply} = GenAgent.ask(name, "fresh")
+    assert_receive {:duplex_started, _pid, opts}
+    assert opts[:thread_id] == nil
+    assert [_failed, fresh] = pids(context.dir)
+    assert reply.session_id == "thread-#{fresh}"
+  end
+
+  test "an unreported usage total keeps the last reported baseline", context do
+    name = start_agent(context)
+    assert {:ok, first} = GenAgent.ask(name, "hello")
+    assert first.usage.input_tokens == 10
+
+    assert {:ok, second} = GenAgent.ask(name, "no usage")
+    refute Enum.any?(second.events, &(&1.kind == :usage))
+    assert %GenAgent.Event{data: result} = Enum.find(second.events, &(&1.kind == :result))
+    refute Map.has_key?(result, :usage_total)
+
+    assert {:ok, third} = GenAgent.ask(name, "again")
+    assert third.usage.input_tokens == 20
+    assert third.usage.output_tokens == 10
+  end
+
+  test "completed message text replaces divergent deltas in all_messages mode", context do
+    name = start_agent(context)
+    assert {:ok, reply} = GenAgent.ask(name, "rewrite text")
+    assert [os_pid] = pids(context.dir)
+    completed = "pid=#{os_pid} turn=1"
+    assert reply.text == "working\n\n#{completed}"
+
+    assert for(event <- reply.events, event.kind == :text, do: event.data.text) ==
+             ["working", completed]
   end
 
   test "an app-server exit on the first turn emits one sanitized error and resumes", context do

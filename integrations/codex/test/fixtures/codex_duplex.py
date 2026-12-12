@@ -16,6 +16,7 @@ turn = 0
 thread = f"thread-{pid}"
 interrupted = None
 unacknowledged = None
+ignore_interrupt = False
 
 
 def emit(*messages):
@@ -50,8 +51,15 @@ for line in sys.stdin:
         emit(response(request, {"userAgent": "fixture"}))
     elif method in ("thread/start", "thread/resume"):
         thread = params.get("threadId", thread)
-        emit(response(request, {"thread": {"id": thread}}))
+        if method == "thread/resume" and (directory / "missing_resume").exists():
+            emit({"id": request["id"], "error": {
+                "code": -32600, "message": f"no rollout found for thread id {thread}",
+            }})
+        else:
+            emit(response(request, {"thread": {"id": thread}}))
     elif method == "turn/interrupt":
+        if ignore_interrupt:
+            continue
         interrupted = params["turnId"]
         if unacknowledged is not None:
             emit(unacknowledged)
@@ -71,6 +79,7 @@ for line in sys.stdin:
             stale = [
                 completion(interrupted),
                 item_event("item/completed", interrupted, stale_item),
+                notice("error", error={"message": "stale interrupt error"}),
             ]
             interrupted = None
 
@@ -84,12 +93,10 @@ for line in sys.stdin:
             print("private app-server stderr", file=sys.stderr, flush=True)
             sys.exit(23)
 
-        if prompt in ("wait", "wait to finish"):
-            emit(
-                accepted,
-                *stale,
-                notice("item/agentMessage/delta", turnId=turn_id, itemId="waiting", delta="waiting"),
-            )
+        if prompt in ("wait", "wait to finish", "ignore interrupt"):
+            ignore_interrupt = prompt == "ignore interrupt"
+            waiting = {"type": "agentMessage", "id": "waiting", "text": "waiting"}
+            emit(accepted, *stale, item_event("item/completed", turn_id, waiting))
             if prompt == "wait to finish":
                 deadline = time.monotonic() + 5
                 while not (directory / "finish").exists():
@@ -98,7 +105,14 @@ for line in sys.stdin:
                     time.sleep(0.01)
             else:
                 continue
-            emit(completion(turn_id))
+            emit(
+                notice("item/agentMessage/delta", turnId=turn_id, itemId="finished", delta="finished"),
+                completion(turn_id),
+            )
+            continue
+
+        if prompt == "fail after interrupt":
+            emit(accepted, *stale, completion(turn_id, "failed"))
             continue
 
         if prompt == "fail":
@@ -113,26 +127,36 @@ for line in sys.stdin:
         agent_message = {"type": "agentMessage", "id": "answer", "text": text}
         commentary = {"type": "agentMessage", "id": "commentary", "text": "working"}
         tools = [
-            {"type": "commandExecution", "id": "command", "command": "echo hi", "exitCode": 0},
+            {"type": "commandExecution", "id": "command", "command": "echo hi", "exitCode": 0,
+             "aggregatedOutput": "hi", "durationMs": 5},
             {"type": "fileChange", "id": "file", "changes": []},
             {"type": "mcpToolCall", "id": "mcp", "server": "fixture", "tool": "test"},
+            {"type": "webSearch", "id": "search", "query": "fixture"},
+            {"type": "collabAgentToolCall", "id": "collab", "receiverThreadIds": ["other"]},
+            {"type": "reasoning", "id": "reasoning", "summary": ["summary"], "content": []},
+            {"type": "todoList", "id": "todos", "items": []},
+            {"type": "error", "id": "error-item", "message": "activity error"},
         ]
         tool_events = [
             item_event(method, turn_id, item)
             for item in tools
             for method in ("item/started", "item/completed")
         ]
+        usage_events = []
+        if prompt != "no usage":
+            usage_events.append(notice("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={
+                "total": {"inputTokens": turn * 10, "outputTokens": turn * 5,
+                          "cachedInputTokens": 0, "reasoningOutputTokens": 0},
+            }))
+        first_delta = "retracted draft" if prompt == "rewrite text" else text[:4]
         emit(
             accepted,
             *stale,
             item_event("item/completed", turn_id, commentary),
             *tool_events,
-            notice("item/agentMessage/delta", turnId=turn_id, itemId="answer", delta=text[:4]),
+            notice("item/agentMessage/delta", turnId=turn_id, itemId="answer", delta=first_delta),
             notice("item/agentMessage/delta", turnId=turn_id, itemId="answer", delta=text[4:]),
             item_event("item/completed", turn_id, agent_message),
-            notice("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={
-                "total": {"inputTokens": turn * 10, "outputTokens": turn * 5,
-                          "cachedInputTokens": 0, "reasoningOutputTokens": 0},
-            }),
+            *usage_events,
             completion(turn_id),
         )
