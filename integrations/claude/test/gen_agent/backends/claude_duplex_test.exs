@@ -402,9 +402,105 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       assert [^old_os_pid, new_os_pid] = cli_pids(context.dir)
       assert flag_value(argv(context.dir, new_os_pid), "--resume") == @session
     end
+
+    # The settle window runs in the holder, so it elapses even though the
+    # watchdog kills every turn long before its own 10 s wait would end.
+    @tag timeout: 60_000
+    test "is replaced under a watchdog shorter than the settle window", context do
+      name = start_agent(context, watchdog_ms: 1_000)
+
+      task = Task.async(fn -> GenAgent.ask(name, "get stuck") end)
+      assert_receive {:stream_event, :text, %{text: "waiting"}}, 5_000
+      assert_receive {:duplex_started, pid, _opts}
+      assert {:error, _watchdog} = Task.await(task, 5_000)
+
+      new_pid = ask_until_restarted(name, 20)
+      assert new_pid != pid
+      refute Process.alive?(pid)
+      assert [_old_os_pid, new_os_pid] = cli_pids(context.dir)
+      assert flag_value(argv(context.dir, new_os_pid), "--resume") == @session
+    end
+  end
+
+  defp ask_until_restarted(_name, 0), do: flunk("the stuck process was never replaced")
+
+  defp ask_until_restarted(name, tries) do
+    _reply = GenAgent.ask(name, "hello")
+
+    receive do
+      {:duplex_started, pid, _opts} -> pid
+    after
+      0 -> ask_until_restarted(name, tries - 1)
+    end
   end
 
   describe "recorded session id" do
+    # Answers turns with a result carrying no session id. On
+    # {:emit_and_die, frame} it sends `frame` to its subscribers and stops.
+    defmodule DyingSession do
+      use GenServer
+
+      def init(test) do
+        send(test, {:dying_started, self()})
+        {:ok, MapSet.new()}
+      end
+
+      def handle_call({:subscribe, pid}, _from, subs), do: {:reply, :ok, MapSet.put(subs, pid)}
+
+      def handle_call({:unsubscribe, pid}, _from, subs),
+        do: {:reply, :ok, MapSet.delete(subs, pid)}
+
+      def handle_call({:send_async, _prompt, caller, _timeout}, _from, subs) do
+        ref = make_ref()
+        result = %ClaudeWrapper.Result{result: "ok", session_id: nil}
+        send(caller, {:claude, {:result, result}})
+        send(caller, {:duplex_turn, ref, {:ok, result}})
+        {:reply, {:ok, ref}, subs}
+      end
+
+      def handle_call(_request, _from, subs), do: {:reply, :ok, subs}
+
+      def handle_info({:emit_and_die, frame}, subs) do
+        Enum.each(subs, &send(&1, {:claude, frame}))
+        {:stop, :normal, subs}
+      end
+    end
+
+    test "frames a dead process sent before its exit choose the resume id", context do
+      test = self()
+
+      # Runs in the holder: the first call starts the session, later ones fail.
+      start_fn = fn opts ->
+        send(test, {:start_opts, opts})
+
+        case Process.put(:dying_started, true) do
+          nil -> GenServer.start_link(DyingSession, test)
+          true -> {:error, :second_start}
+        end
+      end
+
+      name = start_agent(context, duplex_start_fn: start_fn)
+      assert {:ok, %{session_id: nil}} = GenAgent.ask(name, "hello")
+      assert_receive {:start_opts, _first}
+      assert_receive {:dying_started, pid}
+      holder = holder(name)
+
+      # The next checkout is queued ahead of the process's last frame and its
+      # DOWN, so the holder finds the process dead with the frame unhandled.
+      :sys.suspend(holder)
+      task = Task.async(fn -> GenAgent.ask(name, "hello") end)
+      eventually(fn -> Process.info(holder, :message_queue_len) == {:message_queue_len, 1} end)
+
+      ref = Process.monitor(pid)
+      send(pid, {:emit_and_die, {:system_init, "late-id"}})
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+      :sys.resume(holder)
+
+      assert {:error, %{kind: :duplex_start_failed}} = Task.await(task)
+      assert_receive {:start_opts, second}
+      assert second[:query].resume == "late-id"
+    end
+
     test "a first turn interrupted before reading its init resumes the CLI's id", context do
       name = start_agent(context)
 
@@ -474,6 +570,40 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       second_argv = argv(context.dir, second_os_pid)
       assert flag_value(second_argv, "--resume") == "forked-session"
       refute "--fork-session" in second_argv
+    end
+
+    # The session has no id to resume (it continues the latest conversation),
+    # so a restart resumes the id the holder recorded: the fork's.
+    test "a restart resuming the recorded fork does not fork again", context do
+      name = start_agent(context, continue_session: true, fork_session: true)
+
+      task = Task.async(fn -> GenAgent.ask(name, "late-init please") end)
+      assert_receive {:duplex_started, pid, _opts}, 5_000
+      eventually(fn -> cli_pids(context.dir) != [] end)
+      [os_pid] = cli_pids(context.dir)
+      # Interrupt once the CLI has the prompt, 0.3 s before it writes its init.
+      eventually(fn -> File.exists?(Path.join(context.dir, "received.#{os_pid}")) end)
+      GenAgent.interrupt(name)
+      assert {:error, :interrupted} = Task.await(task)
+
+      # Nothing was checkpointed, so the session still carries the fork
+      # selectors; the holder recorded the fork's id.
+      {_state, data} = :sys.get_state(GenAgent.whereis(name))
+      assert data.backend_session.session_id == nil
+      assert data.backend_session.opts[:fork_session]
+      holder = holder(name)
+      eventually(fn -> :sys.get_state(holder).session_id == "forked-session" end)
+
+      System.cmd("kill", ["-9", os_pid])
+      eventually(fn -> not Process.alive?(pid) end)
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.session_id == "forked-session"
+      assert [^os_pid, new_os_pid] = cli_pids(context.dir)
+      new_argv = argv(context.dir, new_os_pid)
+      assert flag_value(new_argv, "--resume") == "forked-session"
+      refute "--fork-session" in new_argv
+      refute "--continue" in new_argv
     end
 
     test "per turn, forks once and later turns resume the fork" do

@@ -98,7 +98,10 @@ defmodule GenAgent.Backends.Claude do
   (a first turn interrupted before its id was checkpointed). It closes the
   process on `reset_session/1` (which also clears the recorded id),
   `terminate_session/1` or the agent's death, killing it if it does not
-  close in time.
+  close in time. With the default Port adapter that wait covers the session
+  process only: the OS CLI process can outlive it briefly while the wrapper
+  signals it, which is harmless after a reset since the next turn starts a
+  new conversation; the Forcola adapter terminates the CLI's process group.
 
     * Turns: each turn sends the prompt to the running process and translates
       its events exactly as in `:per_turn` mode. The model and tools are not
@@ -106,9 +109,11 @@ defmodule GenAgent.Backends.Claude do
     * Interrupt: when GenAgent cancels the prompt task (interrupt, watchdog or
       stop), the CLI receives the protocol `interrupt`. The process accepts
       the next prompt once the interrupted turn's result arrives; the next
-      turn waits up to 10 seconds for that. If it does not arrive, that turn
-      fails with a `:turn_in_flight` error and the process is closed, so the
-      turn after it starts a new process that resumes the conversation.
+      turn waits up to 10 seconds for that. If it does not arrive within 10
+      seconds of a turn first finding the process busy, the process is
+      closed (by that turn, failing with a `:turn_in_flight` error, or by a
+      later turn when a shorter watchdog cancelled the earlier ones), and a
+      new process resumes the conversation.
     * Process exit: a CLI process that exits mid-turn fails the turn with a
       `:duplex_closed` error. The session id is kept, so the next turn
       resumes it in a new process.
@@ -243,11 +248,20 @@ defmodule GenAgent.Backends.Claude do
     do_prompt(session, prompt, checkpoint)
   end
 
+  # Options that chose the conversation; spent once an id is captured.
+  @spent_selectors [:fork_session, :session_id, :continue_session]
+
   defp do_prompt(%__MODULE__{mode: :duplex} = session, prompt, checkpoint) do
     # Built from the session as it is now (after any reset or checkpoint), and
     # used only if the holder has no live process.
     opts = session.opts
-    build = fn resume_id -> duplex_start_opts(opts, resume_id) end
+
+    build = fn resume_id, recorded? ->
+      # A recorded id is a conversation already chosen (forked) by an earlier
+      # process, so the first turn's selectors are spent.
+      opts = if recorded?, do: Keyword.drop(opts, @spent_selectors), else: opts
+      duplex_start_opts(opts, resume_id)
+    end
 
     case Duplex.checkout(session.duplex, session.session_id, build) do
       {:ok, pid, started} ->
@@ -330,9 +344,8 @@ defmodule GenAgent.Backends.Claude do
   # A new id means the selectors that chose the conversation have done their
   # work: a fork has happened, and :session_id or :continue_session would pick
   # the conversation again. Later turns resume the captured id instead, so
-  # neither a per-turn call nor a duplex restart forks again.
-  @spent_selectors [:fork_session, :session_id, :continue_session]
-
+  # neither a per-turn call nor a duplex restart forks again. (@spent_selectors
+  # is defined above do_prompt/3, which also uses it.)
   defp capture_id(%__MODULE__{session_id: sid} = session, sid), do: session
 
   defp capture_id(%__MODULE__{} = session, _sid),
@@ -960,9 +973,8 @@ defmodule GenAgent.Backends.Claude do
     :runner_options
   ]
 
-  # How long a turn waits for an interrupted one to settle, and how often it
-  # asks.
-  @settle_wait_ms 10_000
+  # How often a turn asks whether an interrupted one has settled. How long it
+  # waits is `Duplex.settle_ms/0`.
   @settle_retry_ms 100
 
   # Called by the holder when it starts a process. `resume_id` is the id to
@@ -1000,12 +1012,12 @@ defmodule GenAgent.Backends.Claude do
 
   defp open_turn(holder, pid, prompt, timeout) do
     mref = Process.monitor(pid)
-    deadline = System.monotonic_time(:millisecond) + @settle_wait_ms
+    deadline = System.monotonic_time(:millisecond) + Duplex.settle_ms()
 
     result =
       try do
         :ok = DuplexSession.subscribe(pid)
-        send_turn(pid, prompt, timeout, deadline)
+        send_turn(holder, pid, prompt, timeout, deadline)
       catch
         :exit, _reason -> {:error, :closed}
       end
@@ -1026,17 +1038,21 @@ defmodule GenAgent.Backends.Claude do
     end
   end
 
-  defp send_turn(pid, prompt, timeout, deadline) do
+  defp send_turn(holder, pid, prompt, timeout, deadline, marked? \\ false) do
     case DuplexSession.send_async(pid, prompt, timeout) do
       {:ok, ref} ->
         drop_earlier_frames()
         {:ok, ref}
 
       {:error, %ClaudeWrapper.Error{kind: :turn_in_flight}} ->
-        # An interrupted turn is waiting for its result.
+        # An interrupted turn is waiting for its result. The holder keeps the
+        # time it was first seen busy, so the settle window also runs across
+        # turns killed before their own deadline (a short watchdog).
+        unless marked?, do: Duplex.busy(holder, pid)
+
         if System.monotonic_time(:millisecond) < deadline do
           Process.sleep(@settle_retry_ms)
-          send_turn(pid, prompt, timeout, deadline)
+          send_turn(holder, pid, prompt, timeout, deadline, true)
         else
           {:error, :turn_in_flight}
         end

@@ -9,13 +9,19 @@ defmodule GenAgent.Backends.Claude.Duplex do
   # instead. It is started (unlinked) in the agent process, monitors the agent,
   # and owns the duplex process: it starts it on `checkout/3`, notices its death,
   # and closes it on `retire/2`, `reset/1`, `stop/1` or the agent's death. The
-  # prompt task only calls `checkout/3` and `retire/2`, so its death cannot
-  # affect the process.
+  # prompt task only calls `checkout/3`, `busy/2` and `retire/2`, so its death
+  # cannot affect the process.
   #
   # The holder also subscribes to each process it starts and records the
   # latest session id the CLI reports. A turn killed before it read the init
   # frame never checkpoints that id on the session, so a process started after
   # that turn resumes the recorded id. `reset/1` clears it.
+  #
+  # A process whose interrupted turn never settles refuses every prompt. The
+  # first turn that finds it busy marks it with `busy/2`; once the mark is older
+  # than the settle window, `checkout/3` replaces the process. The mark lives
+  # here, not in the turn, because a watchdog shorter than the window kills
+  # every turn before it could give up on its own.
 
   use GenServer
 
@@ -24,6 +30,13 @@ defmodule GenAgent.Backends.Claude.Duplex do
   @call_timeout 30_000
   # How long a close waits for the process to exit after killing it.
   @kill_wait_ms 5_000
+  # How long a dead process's last frames may take to arrive.
+  @down_wait_ms 1_000
+  # How long an interrupted turn may take to settle.
+  @settle_ms 10_000
+
+  @doc false
+  def settle_ms, do: @settle_ms
 
   @doc false
   def start(agent, start_fn) when is_pid(agent) and is_function(start_fn, 1) do
@@ -34,12 +47,22 @@ defmodule GenAgent.Backends.Claude.Duplex do
   # Returns `{:ok, pid, :reused}` for the live duplex process, or starts one
   # and returns `{:ok, pid, {:started, resume_id}}`. The new process resumes
   # `resume_id` (the caller's, else the recorded one, else nil) with the
-  # options `build.(resume_id)` returns. The caller builds them from the current
-  # session each turn, so the holder keeps no options a reset could leave stale.
-  def checkout(holder, resume_id, build) when is_function(build, 1) do
+  # options `build.(resume_id, recorded?)` returns. The caller builds them from
+  # the current session each turn, so the holder keeps no options a reset could
+  # leave stale.
+  def checkout(holder, resume_id, build) when is_function(build, 2) do
     GenServer.call(holder, {:checkout, resume_id, build}, @call_timeout)
   catch
     :exit, _reason -> {:error, :holder_down}
+  end
+
+  @doc false
+  # Marks `pid` as refusing prompts while an interrupted turn settles. Only the
+  # first mark for a pid counts.
+  def busy(holder, pid) do
+    GenServer.call(holder, {:busy, pid}, @call_timeout)
+  catch
+    :exit, _reason -> :ok
   end
 
   @doc false
@@ -84,19 +107,24 @@ defmodule GenAgent.Backends.Claude.Duplex do
        start_fn: start_fn,
        pid: nil,
        pid_ref: nil,
-       session_id: nil
+       session_id: nil,
+       busy: nil
      }}
   end
 
   @impl GenServer
   def handle_call({:checkout, resume_id, build}, _from, state) do
-    if is_pid(state.pid) and Process.alive?(state.pid) do
+    state = state |> settle_dead() |> replace_stuck()
+
+    if is_pid(state.pid) do
       {:reply, {:ok, state.pid, :reused}, state}
     else
-      state = forget(state)
+      # The caller's id comes from the session; the recorded one, used when the
+      # session has none, comes from a conversation already chosen (and forked).
+      recorded? = is_nil(resume_id) and is_binary(state.session_id)
       resume_id = resume_id || state.session_id
 
-      case start_duplex(state, build, resume_id) do
+      case start_duplex(state, build, resume_id, recorded?) do
         {:ok, pid, ref} ->
           {:reply, {:ok, pid, {:started, resume_id}}, %{state | pid: pid, pid_ref: ref}}
 
@@ -106,6 +134,11 @@ defmodule GenAgent.Backends.Claude.Duplex do
     end
   end
 
+  def handle_call({:busy, pid}, _from, %{pid: pid, busy: nil} = state) when is_pid(pid),
+    do: {:reply, :ok, %{state | busy: {pid, now()}}}
+
+  def handle_call({:busy, _pid}, _from, state), do: {:reply, :ok, state}
+
   def handle_call({:retire, pid}, _from, %{pid: pid} = state) when is_pid(pid),
     do: {:reply, :ok, close(state)}
 
@@ -114,11 +147,9 @@ defmodule GenAgent.Backends.Claude.Duplex do
   def handle_call(:current, _from, state), do: {:reply, state.pid, state}
 
   def handle_call(:reset, _from, state) do
+    # close/1 has handled every frame the process sent; forget what they said.
     state = close(state)
-    # close/1 waited for the process to exit, so every frame it sent is
-    # already here. Drop them so none records the old conversation's id.
-    drop_frames()
-    {:reply, :ok, %{state | session_id: nil}}
+    {:reply, :ok, %{state | session_id: nil, busy: nil}}
   end
 
   @impl GenServer
@@ -126,14 +157,9 @@ defmodule GenAgent.Backends.Claude.Duplex do
     do: {:stop, :normal, state}
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{pid_ref: ref} = state),
-    do: {:noreply, %{state | pid: nil, pid_ref: nil}}
+    do: {:noreply, %{state | pid: nil, pid_ref: nil, busy: nil}}
 
-  def handle_info({:claude, frame}, state) do
-    case frame_session_id(frame) do
-      nil -> {:noreply, state}
-      session_id -> {:noreply, %{state | session_id: session_id}}
-    end
-  end
+  def handle_info({:claude, frame}, state), do: {:noreply, record(state, frame)}
 
   def handle_info(_message, state), do: {:noreply, state}
 
@@ -141,6 +167,21 @@ defmodule GenAgent.Backends.Claude.Duplex do
   def terminate(_reason, state) do
     close(state)
     :ok
+  end
+
+  # The holder subscribes only to its current process, so every frame is that
+  # process's. A result ends the interrupted turn a busy mark waits on.
+  defp record(state, frame) do
+    state =
+      case frame do
+        {tag, %Result{}} when tag in [:result, :unsolicited_result] -> %{state | busy: nil}
+        _frame -> state
+      end
+
+    case frame_session_id(frame) do
+      nil -> state
+      session_id -> %{state | session_id: session_id}
+    end
   end
 
   defp frame_session_id({:system_init, session_id}) when is_binary(session_id), do: session_id
@@ -151,8 +192,35 @@ defmodule GenAgent.Backends.Claude.Duplex do
 
   defp frame_session_id(_frame), do: nil
 
-  defp start_duplex(state, build, resume_id) do
-    case state.start_fn.(build.(resume_id) ++ [owner: self()]) do
+  # A process can be dead before the holder has handled its last frames: a
+  # checkout queued ahead of them finds it dead first. Its frames all precede
+  # its DOWN in this mailbox (one sender's messages arrive in order, and the
+  # DOWN is sent after them), so handle them up to the DOWN before a resume id
+  # is chosen.
+  defp settle_dead(%{pid: pid, pid_ref: ref} = state) when is_pid(pid) do
+    if Process.alive?(pid), do: state, else: await_down(state, pid, ref)
+  end
+
+  defp settle_dead(state), do: state
+
+  defp await_down(state, pid, ref) do
+    receive do
+      {:claude, frame} -> await_down(record(state, frame), pid, ref)
+      {:DOWN, ^ref, :process, ^pid, _reason} -> %{state | pid: nil, pid_ref: nil, busy: nil}
+    after
+      @down_wait_ms -> forget(state)
+    end
+  end
+
+  # A process busy for longer than the settle window will not settle.
+  defp replace_stuck(%{pid: pid, busy: {pid, since}} = state) when is_pid(pid) do
+    if now() - since >= @settle_ms, do: close(state), else: state
+  end
+
+  defp replace_stuck(state), do: state
+
+  defp start_duplex(state, build, resume_id, recorded?) do
+    case state.start_fn.(build.(resume_id, recorded?) ++ [owner: self()]) do
       {:ok, pid} when is_pid(pid) -> subscribe(pid)
       {:error, reason} -> {:error, reason}
       other -> {:error, {:invalid_start_result, other}}
@@ -177,8 +245,9 @@ defmodule GenAgent.Backends.Claude.Duplex do
   end
 
   # Closes the process and waits for it to exit, so a reset never leaves two
-  # live processes. A process that does not close in time is killed, and the
-  # wait after that is bounded too.
+  # live session processes. A process that does not close in time is killed,
+  # and the wait after that is bounded too. Then the frames it sent before
+  # exiting are handled, so none is mistaken for a later process's.
   defp close(%{pid: pid} = state) when is_pid(pid) do
     state = forget(state)
     ref = Process.monitor(pid)
@@ -197,21 +266,23 @@ defmodule GenAgent.Backends.Claude.Duplex do
         Process.demonitor(ref, [:flush])
     end
 
-    state
+    record_queued_frames(state)
   end
 
   defp close(state), do: state
 
-  defp forget(%{pid_ref: ref} = state) do
-    if ref, do: Process.demonitor(ref, [:flush])
-    %{state | pid: nil, pid_ref: nil}
-  end
-
-  defp drop_frames do
+  defp record_queued_frames(state) do
     receive do
-      {:claude, _frame} -> drop_frames()
+      {:claude, frame} -> state |> record(frame) |> record_queued_frames()
     after
-      0 -> :ok
+      0 -> state
     end
   end
+
+  defp forget(%{pid_ref: ref} = state) do
+    if ref, do: Process.demonitor(ref, [:flush])
+    %{state | pid: nil, pid_ref: nil, busy: nil}
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
 end
