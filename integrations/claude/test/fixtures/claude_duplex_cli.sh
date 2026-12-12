@@ -31,7 +31,8 @@ for arg in "$@"; do
 done
 
 if [ -n "$resume" ]; then session=$resume; fi
-if [ -n "$resume" ] && [ -n "$fork" ]; then session=forked-session; fi
+# With or without --resume (--continue forks the latest conversation).
+if [ -n "$fork" ]; then session=forked-session; fi
 
 turn=0
 pending=
