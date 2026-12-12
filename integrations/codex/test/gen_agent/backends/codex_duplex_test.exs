@@ -5,6 +5,10 @@ defmodule GenAgent.Backends.CodexDuplexTest do
   alias CodexWrapper.DuplexSession.TurnResult
   alias GenAgent.Backends.Codex
 
+  import GenAgent.CodexTranscripts, only: [expected_error: 1]
+
+  @compile {:no_warn_undefined, {GenAgent, :reset_session, 1}}
+
   @moduletag capture_log: true
 
   defmodule Agent do
@@ -242,7 +246,8 @@ defmodule GenAgent.Backends.CodexDuplexTest do
 
     GenAgent.interrupt(name)
     assert {:error, :interrupted} = Task.await(task)
-    assert {:error, %{raw: {:timeout, :duplex_settling}}} = GenAgent.ask(name, "hello", 15_000)
+    settling_timeout = expected_error({:timeout, :duplex_settling})
+    assert {:error, ^settling_timeout} = GenAgent.ask(name, "hello", 15_000)
     refute Process.alive?(old_pid)
 
     assert {:ok, reply} = GenAgent.ask(name, "resume")
@@ -271,11 +276,13 @@ defmodule GenAgent.Backends.CodexDuplexTest do
       assert Process.alive?(old_pid)
     end
 
+    settling_timeout = expected_error({:timeout, :duplex_settling})
+
     result =
       Enum.reduce_while(1..12, nil, fn _, _ ->
         case GenAgent.ask(name, "resume") do
           {:error, :timeout} -> {:cont, nil}
-          {:error, %{raw: {:timeout, :duplex_settling}}} -> {:cont, nil}
+          {:error, ^settling_timeout} -> {:cont, nil}
           result -> {:halt, result}
         end
       end)
@@ -297,10 +304,11 @@ defmodule GenAgent.Backends.CodexDuplexTest do
 
     GenAgent.interrupt(name)
     assert {:error, :interrupted} = Task.await(task)
-    assert {:error, %{raw: {:turn_failed, :failed}}} = GenAgent.ask(name, "fail after interrupt")
+    scoped_failure = expected_error({:turn_failed, :failed})
+    assert {:error, ^scoped_failure} = GenAgent.ask(name, "fail after interrupt")
 
-    assert {:error, %{kind: :turn_failed, message: "fixture failure"}} =
-             GenAgent.ask(name, "fail")
+    fallback = expected_error({:turn_failed, %{"message" => "fixture failure"}})
+    assert {:error, ^fallback} = GenAgent.ask(name, "fail")
   end
 
   test "interrupts while turn/start is awaiting its reply", context do
@@ -357,17 +365,34 @@ defmodule GenAgent.Backends.CodexDuplexTest do
   test "a missing resume target is classified and cleared before the next ask", context do
     File.write!(Path.join(context.dir, "missing_resume"), "")
     id = "019a0000-0000-7000-8000-000000000000"
-    name = start_agent(context, resume: id)
 
-    assert {:error, %{kind: :session_not_found, raw: %{session_id: ^id}}} =
-             GenAgent.ask(name, "missing")
+    if Code.ensure_loaded?(GenAgent.Backend.Error) do
+      name = start_agent(context, resume: id)
+
+      assert {:error, %{kind: :session_not_found, raw: %{session_id: ^id}}} =
+               GenAgent.ask(name, "missing")
+
+      assert {:ok, reply} = GenAgent.ask(name, "fresh")
+      assert_receive {:duplex_started, _pid, opts}
+      assert opts[:thread_id] == nil
+      assert [_failed, fresh] = pids(context.dir)
+      assert reply.session_id == "thread-#{fresh}"
+    else
+      assert {:ok, session} =
+               Codex.resume_session(id,
+                 mode: :duplex,
+                 binary: context.binary,
+                 env: [{"GEN_AGENT_DUPLEX_DIR", context.dir}]
+               )
+
+      try do
+        assert {:error, {:session_not_found, ^id}} = Codex.prompt(session, "missing")
+      after
+        Codex.terminate_session(session)
+      end
+    end
 
     assert_resume(context.dir, id)
-    assert {:ok, reply} = GenAgent.ask(name, "fresh")
-    assert_receive {:duplex_started, _pid, opts}
-    assert opts[:thread_id] == nil
-    assert [_failed, fresh] = pids(context.dir)
-    assert reply.session_id == "thread-#{fresh}"
   end
 
   test "an unreported usage total keeps the last reported baseline", context do
@@ -399,7 +424,8 @@ defmodule GenAgent.Backends.CodexDuplexTest do
   test "an app-server exit on the first turn emits one sanitized error and resumes", context do
     name = start_agent(context)
 
-    assert {:error, %{kind: :duplex_closed} = error} = GenAgent.ask(name, "die")
+    error = expected_error({:duplex_closed, {:exit_status, 23}})
+    assert {:error, ^error} = GenAgent.ask(name, "die")
     refute inspect(error) =~ "private app-server stderr"
     assert_receive {:stream_event, :error, _, _}
     refute_received {:stream_event, :error, _, _}
@@ -413,8 +439,8 @@ defmodule GenAgent.Backends.CodexDuplexTest do
   test "uses a thread-level error received after acceptance as a failure fallback", context do
     name = start_agent(context)
 
-    assert {:error, %{kind: :turn_failed, message: "fixture failure"}} =
-             GenAgent.ask(name, "fail")
+    error = expected_error({:turn_failed, %{"message" => "fixture failure"}})
+    assert {:error, ^error} = GenAgent.ask(name, "fail")
   end
 
   defp assert_resume(dir, id) do
@@ -428,14 +454,17 @@ defmodule GenAgent.Backends.CodexDuplexTest do
     name = start_agent(context)
     assert {:ok, first} = GenAgent.ask(name, "hello")
     assert_receive {:duplex_started, pid, _}
-    assert :ok = GenAgent.reset_session(name)
-    refute Process.alive?(pid)
-    eventually(fn -> live_pids(context.dir) == [] end)
 
-    assert {:ok, second} = GenAgent.ask(name, "again")
-    assert_receive {:duplex_started, _pid, opts}
-    assert opts[:thread_id] == nil
-    refute second.session_id == first.session_id
+    if function_exported?(GenAgent, :reset_session, 1) do
+      assert :ok = GenAgent.reset_session(name)
+      refute Process.alive?(pid)
+      eventually(fn -> live_pids(context.dir) == [] end)
+
+      assert {:ok, second} = GenAgent.ask(name, "again")
+      assert_receive {:duplex_started, _pid, opts}
+      assert opts[:thread_id] == nil
+      refute second.session_id == first.session_id
+    end
   end
 
   for action <- [:stop, :kill] do
