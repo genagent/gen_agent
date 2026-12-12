@@ -259,7 +259,7 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
          _state
        )
        when type in @action_item_types do
-    [Event.new(:tool_use, Map.take(item, ["id", "type", "server", "tool"]))]
+    tool_use_events(item)
   end
 
   defp translate_one(
@@ -275,12 +275,6 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
          state
        ) do
     total = extract_total(data)
-
-    usage_events =
-      case usage_delta(total, state.baseline) do
-        delta when map_size(delta) == 0 -> []
-        delta -> [Event.new(:usage, put_context_tokens(delta))]
-      end
 
     # Codex's terminal event carries no assembled text -- the agent's
     # response arrives as earlier `item.completed` -> `:text` events.
@@ -303,7 +297,7 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
       |> put_response_text(state)
       |> drop_nil_values()
 
-    usage_events ++ [Event.new(:result, result_data)]
+    usage_events(total, state.baseline) ++ [Event.new(:result, result_data)]
   end
 
   defp translate_one(%JsonLineEvent{}, _state), do: []
@@ -312,16 +306,21 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
   # item.completed -- per item.type
   # ---------------------------------------------------------------------------
 
-  defp translate_item(%{"type" => "agent_message", "text" => text}) when is_binary(text) do
+  @doc false
+  def tool_use_events(item),
+    do: [Event.new(:tool_use, Map.take(item, ["id", "type", "server", "tool"]))]
+
+  @doc false
+  def translate_item(%{"type" => "agent_message", "text" => text}) when is_binary(text) do
     [Event.new(:text, %{text: text, message_boundary: true})]
   end
 
-  defp translate_item(%{"type" => type} = item)
-       when type in @action_item_types or type in @activity_item_types do
+  def translate_item(%{"type" => type} = item)
+      when type in @action_item_types or type in @activity_item_types do
     [Event.new(:tool_result, item)]
   end
 
-  defp translate_item(_), do: []
+  def translate_item(_), do: []
 
   # ---------------------------------------------------------------------------
   # Helpers
@@ -372,6 +371,14 @@ defmodule GenAgent.Backends.Codex.EventTranslator do
     do: Map.put(delta, :context_tokens, input)
 
   defp put_context_tokens(delta), do: delta
+
+  @doc false
+  def usage_events(total, baseline) do
+    case usage_delta(total, baseline) do
+      delta when map_size(delta) == 0 -> []
+      delta -> [Event.new(:usage, put_context_tokens(delta))]
+    end
+  end
 
   defp usage_delta(total, baseline) do
     for {field, value} <- total,
