@@ -18,16 +18,17 @@ defmodule GenAgent.Backends.Claude.Duplex do
   @call_timeout 30_000
 
   @doc false
-  def start(agent, build_opts, start_fn)
-      when is_pid(agent) and is_function(build_opts, 1) and is_function(start_fn, 1) do
-    GenServer.start(__MODULE__, {agent, build_opts, start_fn})
+  def start(agent, start_fn) when is_pid(agent) and is_function(start_fn, 1) do
+    GenServer.start(__MODULE__, {agent, start_fn})
   end
 
   @doc false
-  # Returns the live duplex pid, starting one (resuming `resume_id` when given)
-  # if there is none. `:started` tells the caller the process is new.
-  def checkout(holder, resume_id) do
-    GenServer.call(holder, {:checkout, resume_id}, @call_timeout)
+  # Returns the live duplex pid, or starts one with `start_opts` if there is
+  # none. The caller builds `start_opts` from the current session each turn,
+  # so the holder keeps no options that a reset could leave stale. `:started`
+  # tells the caller the process is new.
+  def checkout(holder, start_opts) when is_list(start_opts) do
+    GenServer.call(holder, {:checkout, start_opts}, @call_timeout)
   catch
     :exit, _reason -> {:error, :holder_down}
   end
@@ -54,29 +55,22 @@ defmodule GenAgent.Backends.Claude.Duplex do
   end
 
   @impl GenServer
-  def init({agent, build_opts, start_fn}) do
+  def init({agent, start_fn}) do
     # The duplex process is started linked to the holder; its exit must not
     # take the holder down.
     Process.flag(:trap_exit, true)
 
-    {:ok,
-     %{
-       agent_ref: Process.monitor(agent),
-       build_opts: build_opts,
-       start_fn: start_fn,
-       pid: nil,
-       pid_ref: nil
-     }}
+    {:ok, %{agent_ref: Process.monitor(agent), start_fn: start_fn, pid: nil, pid_ref: nil}}
   end
 
   @impl GenServer
-  def handle_call({:checkout, resume_id}, _from, state) do
+  def handle_call({:checkout, start_opts}, _from, state) do
     if is_pid(state.pid) and Process.alive?(state.pid) do
       {:reply, {:ok, state.pid, :reused}, state}
     else
       state = forget(state)
 
-      case start_duplex(state, resume_id) do
+      case start_duplex(state, start_opts) do
         {:ok, pid} ->
           {:reply, {:ok, pid, :started}, %{state | pid: pid, pid_ref: Process.monitor(pid)}}
 
@@ -105,10 +99,8 @@ defmodule GenAgent.Backends.Claude.Duplex do
     :ok
   end
 
-  defp start_duplex(state, resume_id) do
-    opts = state.build_opts.(resume_id) ++ [owner: self()]
-
-    case state.start_fn.(opts) do
+  defp start_duplex(state, start_opts) do
+    case state.start_fn.(start_opts ++ [owner: self()]) do
       {:ok, pid} when is_pid(pid) -> {:ok, pid}
       {:error, reason} -> {:error, reason}
       other -> {:error, {:invalid_start_result, other}}

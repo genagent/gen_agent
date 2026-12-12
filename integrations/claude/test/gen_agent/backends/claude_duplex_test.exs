@@ -201,6 +201,100 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
     end
   end
 
+  describe "reset" do
+    test "drops a resumed conversation from the next process's options", context do
+      name = start_agent(context, resume: "old-id")
+
+      assert {:ok, first} = GenAgent.ask(name, "hello")
+      assert first.session_id == "old-id"
+      assert [first_os_pid] = cli_pids(context.dir)
+      assert flag_value(argv(context.dir, first_os_pid), "--resume") == "old-id"
+
+      assert :ok = GenAgent.reset_session(name)
+
+      assert {:ok, second} = GenAgent.ask(name, "hello")
+      assert second.session_id == @session
+      assert [_first, second_os_pid] = cli_pids(context.dir)
+      refute "--resume" in argv(context.dir, second_os_pid)
+    end
+  end
+
+  describe "earlier turns' frames" do
+    # Stands in for ClaudeWrapper.DuplexSession, answering the calls the
+    # backend makes. On send_async it sends the caller `stale` frames (an
+    # earlier turn's, which the session broadcast before this send), then
+    # replies. Like the real session, which sees the CLI's output for the
+    # prompt only after a round trip, it sends the `fresh` frames and then the
+    # turn's {:duplex_turn, ref, {:ok, result}} reply a little later.
+    defmodule ScriptedSession do
+      use GenServer
+
+      def init(script), do: {:ok, script}
+
+      def handle_call({:subscribe, _pid}, _from, script), do: {:reply, :ok, script}
+      def handle_call({:unsubscribe, _pid}, _from, script), do: {:reply, :ok, script}
+      def handle_call({:cancel, _ref}, _from, script), do: {:reply, :ok, script}
+
+      def handle_call({:send_async, _prompt, caller, _timeout}, from, script) do
+        ref = make_ref()
+        Enum.each(script.stale, &send(caller, {:claude, &1}))
+        GenServer.reply(from, {:ok, ref})
+        Process.send_after(self(), {:cli_output, caller, ref}, 50)
+        {:noreply, script}
+      end
+
+      def handle_info({:cli_output, caller, ref}, script) do
+        Enum.each(script.fresh, &send(caller, {:claude, &1}))
+        send(caller, {:duplex_turn, ref, {:ok, script.reply}})
+        {:noreply, script}
+      end
+    end
+
+    defp scripted(context, script) do
+      start_fn = fn _opts -> GenServer.start_link(ScriptedSession, script) end
+      start_agent(context, duplex_start_fn: start_fn)
+    end
+
+    defp result(text, session_id),
+      do: %ClaudeWrapper.Result{result: text, session_id: session_id}
+
+    test "a result already in the mailbox when the send succeeds is not this turn's",
+         context do
+      # The interrupted turn settled after subscribe but before the first
+      # send_async, which therefore succeeded without a :turn_in_flight retry.
+      name =
+        scripted(context, %{
+          stale: [
+            {:system_init, "fresh-session"},
+            {:assistant, %{"type" => "assistant", "message" => %{"content" => []}}},
+            {:result, result("stale", "fresh-session")}
+          ],
+          fresh: [
+            {:system_init, "fresh-session"},
+            {:result, result("fresh", "fresh-session")}
+          ],
+          reply: result("fresh", "fresh-session")
+        })
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.text == "fresh"
+      assert reply.session_id == "fresh-session"
+    end
+
+    test "the turn's reply completes the turn when its result frame is missing", context do
+      name =
+        scripted(context, %{
+          stale: [],
+          fresh: [],
+          reply: result("from-reply", "reply-session")
+        })
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.text == "from-reply"
+      assert reply.session_id == "reply-session"
+    end
+  end
+
   describe "process exit" do
     test "a killed process is restarted with --resume on the next turn", context do
       name = start_agent(context)
