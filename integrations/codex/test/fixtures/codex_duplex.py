@@ -17,6 +17,7 @@ thread = f"thread-{pid}"
 interrupted = None
 unacknowledged = None
 ignore_interrupt = False
+never_settle = False
 
 
 def emit(*messages):
@@ -65,6 +66,8 @@ for line in sys.stdin:
             emit(unacknowledged)
             unacknowledged = None
         emit(response(request, {}))
+        if never_settle:
+            continue
         # Force the immediately following ask to wait for settlement.
         time.sleep(0.2)
         emit(completion(interrupted, "interrupted"))
@@ -93,8 +96,9 @@ for line in sys.stdin:
             print("private app-server stderr", file=sys.stderr, flush=True)
             sys.exit(23)
 
-        if prompt in ("wait", "wait to finish", "ignore interrupt"):
+        if prompt in ("wait", "wait to finish", "ignore interrupt", "never settle"):
             ignore_interrupt = prompt == "ignore interrupt"
+            never_settle = prompt == "never settle"
             waiting = {"type": "agentMessage", "id": "waiting", "text": "waiting"}
             emit(accepted, *stale, item_event("item/completed", turn_id, waiting))
             if prompt == "wait to finish":
