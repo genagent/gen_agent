@@ -77,13 +77,7 @@ defmodule GenAgent.Backends.Codex.Duplex do
   defp start_turn(holder, pid, prompt, params, deadline) do
     case DuplexSession.start_turn(pid, prompt, params: params, request_timeout: @request_timeout) do
       {:error, :turn_in_progress} ->
-        with {:ok, deadline} <- settle_deadline(holder, pid, deadline) do
-          Process.sleep(min(25, max(0, deadline - now())))
-
-          if now() < deadline,
-            do: start_turn(holder, pid, prompt, params, deadline),
-            else: {:error, {:timeout, :duplex_settling}}
-        end
+        retry_busy_turn(holder, pid, prompt, params, deadline)
 
       {:error, {:session_exit, reason}} ->
         {:error, {:duplex_closed, reason}}
@@ -93,6 +87,16 @@ defmodule GenAgent.Backends.Codex.Duplex do
 
       outcome ->
         outcome
+    end
+  end
+
+  defp retry_busy_turn(holder, pid, prompt, params, deadline) do
+    with {:ok, deadline} <- settle_deadline(holder, pid, deadline) do
+      Process.sleep(min(25, max(0, deadline - now())))
+
+      if now() < deadline,
+        do: start_turn(holder, pid, prompt, params, deadline),
+        else: {:error, {:timeout, :duplex_settling}}
     end
   end
 
