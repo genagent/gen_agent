@@ -6,10 +6,16 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
   alias ClaudeWrapper.DuplexSession
   alias GenAgent.Backends.Claude
+  alias GenAgent.Backends.Claude.Duplex
 
   @moduletag capture_log: true
 
   @session "duplex-fixture-session"
+
+  # GenAgent.reset_session/1 is not in every supported core (Hex 0.6.0 lacks it).
+  @compile {:no_warn_undefined, {GenAgent, :reset_session, 1}}
+  @reset_session? Code.ensure_loaded?(GenAgent) and
+                    function_exported?(GenAgent, :reset_session, 1)
 
   defmodule Agent do
     use GenAgent
@@ -103,6 +109,18 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
     data.backend_session.duplex
   end
 
+  # Asserts `reason` is a `kind` error and returns its message: a normalized
+  # GenAgent.Backend.Error, or under a core without it the raw {kind, message}.
+  defp assert_error_kind(reason, kind) do
+    if Code.ensure_loaded?(GenAgent.Backend.Error) do
+      assert %{kind: ^kind, message: message} = reason
+      message
+    else
+      assert {^kind, message} = reason
+      message
+    end
+  end
+
   defp eventually(fun, timeout \\ 5_000) do
     deadline = System.monotonic_time(:millisecond) + timeout
     do_eventually(fun, deadline)
@@ -152,7 +170,8 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
          context do
       name = start_agent(context, timeout: 300)
 
-      assert {:error, %{kind: :timeout}} = GenAgent.ask(name, "be slow")
+      assert {:error, reason} = GenAgent.ask(name, "be slow")
+      assert_error_kind(reason, :timeout)
       assert {:ok, reply} = GenAgent.ask(name, "hello")
       assert reply.text =~ "turn=2"
       assert [_os_pid] = cli_pids(context.dir)
@@ -161,7 +180,8 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
     test "a process that fails to start fails the turn", context do
       name = start_agent(context, duplex_start_fn: fn _opts -> {:error, :boom} end)
 
-      assert {:error, %{kind: :duplex_start_failed} = error} = GenAgent.ask(name, "hello")
+      assert {:error, error} = GenAgent.ask(name, "hello")
+      assert_error_kind(error, :duplex_start_failed)
       refute inspect(error) =~ "boom"
     end
   end
@@ -189,19 +209,23 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       assert Process.alive?(pid)
       assert cli_pids(context.dir) == [os_pid]
 
-      assert :ok = GenAgent.reset_session(name)
-      refute Process.alive?(pid)
-      eventually(fn -> live_cli_pids(context.dir) == [] end)
+      if @reset_session? do
+        assert :ok = GenAgent.reset_session(name)
+        refute Process.alive?(pid)
+        eventually(fn -> live_cli_pids(context.dir) == [] end)
 
-      # The next turn starts a fresh conversation, without --resume.
-      assert {:ok, _reply} = GenAgent.ask(name, "hello")
-      assert_receive {:duplex_started, _pid, _opts}
-      assert [_old, new_os_pid] = cli_pids(context.dir)
-      refute "--resume" in argv(context.dir, new_os_pid)
+        # The next turn starts a fresh conversation, without --resume.
+        assert {:ok, _reply} = GenAgent.ask(name, "hello")
+        assert_receive {:duplex_started, _pid, _opts}
+        assert [_old, new_os_pid] = cli_pids(context.dir)
+        refute "--resume" in argv(context.dir, new_os_pid)
+      end
     end
   end
 
   describe "reset" do
+    unless @reset_session?, do: @tag(skip: "needs GenAgent.reset_session/1")
+
     test "drops a resumed conversation from the next process's options", context do
       name = start_agent(context, resume: "old-id")
 
@@ -391,7 +415,8 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       GenAgent.interrupt(name)
       assert {:error, :interrupted} = Task.await(task)
 
-      assert {:error, %{kind: :turn_in_flight}} = GenAgent.ask(name, "hello")
+      assert {:error, reason} = GenAgent.ask(name, "hello")
+      assert_error_kind(reason, :turn_in_flight)
       refute Process.alive?(pid)
       assert [old_os_pid] = cli_pids(context.dir)
       eventually(fn -> live_cli_pids(context.dir) == [] end)
@@ -496,7 +521,8 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
       :sys.resume(holder)
 
-      assert {:error, %{kind: :duplex_start_failed}} = Task.await(task)
+      assert {:error, reason} = Task.await(task)
+      assert_error_kind(reason, :duplex_start_failed)
       assert_receive {:start_opts, second}
       assert second[:query].resume == "late-id"
     end
@@ -538,13 +564,24 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
       # As the per-turn conformance test for a missing resume target asserts.
       assert {:error, reason} = GenAgent.ask(name, "hello")
-      assert %{kind: :session_not_found, retryable?: false, raw: %{session_id: ^id}} = reason
 
-      assert {:ok, reply} = GenAgent.ask(name, "hello")
-      assert reply.session_id == @session
-      assert [first_os_pid, second_os_pid] = cli_pids(context.dir)
+      if Code.ensure_loaded?(GenAgent.Backend.Error) do
+        assert %{kind: :session_not_found, retryable?: false, raw: %{session_id: ^id}} = reason
+      else
+        assert reason == {:session_not_found, id}
+      end
+
+      assert [first_os_pid] = cli_pids(context.dir)
       assert flag_value(argv(context.dir, first_os_pid), "--resume") == id
-      refute "--resume" in argv(context.dir, second_os_pid)
+
+      # Clearing the missing id after :session_not_found is a core feature
+      # the Hex minimum lacks; the conformance test guards it the same way.
+      if System.get_env("GEN_AGENT_HEX") != "1" do
+        assert {:ok, reply} = GenAgent.ask(name, "hello")
+        assert reply.session_id == @session
+        assert [^first_os_pid, second_os_pid] = cli_pids(context.dir)
+        refute "--resume" in argv(context.dir, second_os_pid)
+      end
     end
   end
 
@@ -674,7 +711,9 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       assert {:ok, _reply} = GenAgent.ask(name, "hello")
       assert_receive {:hanging_started, pid}
 
-      assert :ok = GenAgent.reset_session(name)
+      # The holder's reset, which GenAgent.reset_session/1 reaches through the
+      # backend, called directly so the test runs under every core.
+      assert :ok = Duplex.reset(holder(name))
       refute Process.alive?(pid)
     end
   end
@@ -703,8 +742,8 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
     test "a CLI exit mid-turn fails the turn and the next turn resumes", context do
       name = start_agent(context)
 
-      assert {:error, %{kind: :duplex_closed} = error} = GenAgent.ask(name, "die")
-      assert error.message == "the Claude duplex process exited"
+      assert {:error, error} = GenAgent.ask(name, "die")
+      assert assert_error_kind(error, :duplex_closed) == "the Claude duplex process exited"
 
       assert {:ok, reply} = GenAgent.ask(name, "hello")
       assert reply.session_id == @session
@@ -796,7 +835,8 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
         name = start_agent(context, runner: runner, duplex_start_fn: start_fn)
 
-        assert {:error, %{kind: :duplex_start_failed}} = GenAgent.ask(name, "hello")
+        assert {:error, reason} = GenAgent.ask(name, "hello")
+        assert_error_kind(reason, :duplex_start_failed)
         assert_receive {:start_opts, opts}
         assert opts[:adapter] == adapter, inspect(runner)
       end

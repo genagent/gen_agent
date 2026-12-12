@@ -18,6 +18,9 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
   alias ClaudeWrapper.StreamEvent
   alias GenAgent.Backends.Claude.EventTranslator
 
+  # GenAgent.reset_session/1 is guarded at its call; Hex core 0.6.0 lacks it.
+  @compile {:no_warn_undefined, {GenAgent, :reset_session, 1}}
+
   defmodule ClaudeAgent do
     use GenAgent
 
@@ -404,6 +407,8 @@ defmodule GenAgent.Backends.ClaudeIntegrationTest do
       assert_in_delta next.usage.cost_usd, 0.00064002, 1.0e-10
     end
 
+    # The rejected checkpoint raises in the prompt task, which logs its crash.
+    @tag capture_log: true
     test "conflicting raw Claude IDs fail the turn without replacing the first ID" do
       stream_fn = fn _prompt, _opts ->
         [
