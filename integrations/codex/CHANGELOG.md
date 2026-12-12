@@ -31,6 +31,20 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.11.0](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.10.1...gen_agent_codex-v0.11.0) (2026-12-12)
+
+
+### Features
+
+* **codex:** opt-in duplex mode over CodexWrapper.DuplexSession ([9ae5183](https://github.com/genagent/gen_agent/commit/9ae5183121acd951919f19cc5cb9419a72586711))
+
+
+### Bug Fixes
+
+* **codex:** drop a turn-id guard that can never match ([49e5fc9](https://github.com/genagent/gen_agent/commit/49e5fc9ab3e52c5210bb3331768d2156f0ad33ce))
+* **codex:** keep duplex settlement deadline across watchdogs ([1a20108](https://github.com/genagent/gen_agent/commit/1a201081d1ec1a6337286eeefa413c29f9150a87))
+* **codex:** recover duplex sessions and align event translation ([a293dd3](https://github.com/genagent/gen_agent/commit/a293dd379caf649490bdedf0fbb7864b7874e21c))
+
 ## [0.10.1](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.10.0...gen_agent_codex-v0.10.1) (2026-12-09)
 
 
