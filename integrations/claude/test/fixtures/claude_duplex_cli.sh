@@ -1,12 +1,19 @@
 #!/bin/sh
 # Fake Claude CLI for duplex mode. Reads stream-json user messages and control
 # requests on stdin, one per line, and answers on stdout the way Claude Code
-# does. Records its pid in $GEN_AGENT_DUPLEX_DIR/pids and its argv in
-# $GEN_AGENT_DUPLEX_DIR/argv.<pid>.
+# does. Records its pid in $GEN_AGENT_DUPLEX_DIR/pids, its argv in
+# $GEN_AGENT_DUPLEX_DIR/argv.<pid>, and each prompt it reads in
+# $GEN_AGENT_DUPLEX_DIR/received.<pid>.
+#
+# The session id is the --resume target, "forked-session" with
+# --fork-session, else "duplex-fixture-session". Resuming "missing-session"
+# answers every prompt as Claude Code does for a resume target it cannot find.
 #
 # Prompts: "slow" starts a turn that ends only when interrupted (its result
-# arrives 0.5 s after the interrupt); "die" exits mid-turn; anything else
-# replies "pid=<pid> turn=<n>".
+# arrives 0.5 s after the interrupt); "stuck" one whose interrupt is
+# acknowledged but never ends it; "late-init" writes its init 0.3 s after
+# reading the prompt, then behaves like "slow"; "die" exits mid-turn; anything
+# else replies "pid=<pid> turn=<n>".
 set -u
 
 dir=${GEN_AGENT_DUPLEX_DIR:?}
@@ -14,11 +21,17 @@ printf '%s\n' "$$" >> "$dir/pids"
 printf '%s\n' "$@" > "$dir/argv.$$"
 
 session=duplex-fixture-session
+resume=
+fork=
 previous=
 for arg in "$@"; do
-  if [ "$previous" = "--resume" ]; then session=$arg; fi
+  if [ "$previous" = "--resume" ]; then resume=$arg; fi
+  if [ "$arg" = "--fork-session" ]; then fork=yes; fi
   previous=$arg
 done
+
+if [ -n "$resume" ]; then session=$resume; fi
+if [ -n "$resume" ] && [ -n "$fork" ]; then session=forked-session; fi
 
 turn=0
 pending=
@@ -26,6 +39,14 @@ pending=
 result() {
   printf '{"type":"result","subtype":"%s","is_error":%s,"result":"%s","session_id":"%s","num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2}}\n' \
     "$1" "$2" "$3" "$session"
+}
+
+init() {
+  printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model"}\n' "$session"
+}
+
+waiting() {
+  printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"waiting"}}}'
 }
 
 while IFS= read -r line; do
@@ -42,17 +63,36 @@ while IFS= read -r line; do
       ;;
     *'"type":"user"'*)
       turn=$((turn + 1))
-      printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model"}\n' "$session"
+      printf '%s\n' "$line" >> "$dir/received.$$"
+
+      if [ "$resume" = "missing-session" ]; then
+        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"%s","errors":["No conversation found with session ID: %s"]}\n' \
+          "$resume" "$resume"
+        continue
+      fi
 
       case "$line" in
-        *slow*)
-          printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"waiting"}}}'
+        *late-init*)
+          sleep 0.3
+          init
+          waiting
           pending=yes
           ;;
+        *slow*)
+          init
+          waiting
+          pending=yes
+          ;;
+        *stuck*)
+          init
+          waiting
+          ;;
         *die*)
+          init
           exit 3
           ;;
         *)
+          init
           text="pid=$$ turn=$turn"
           printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$text"
           result success false "$text"

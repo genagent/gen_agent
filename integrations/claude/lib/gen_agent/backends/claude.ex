@@ -93,8 +93,12 @@ defmodule GenAgent.Backends.Claude do
   new CLI process per turn. `start_session/1` starts a small holder process,
   unlinked, that monitors the agent. The holder starts the CLI process lazily
   on the first turn, and again on the turn after it dies, then resuming the
-  stored session id with `--resume`. It closes the process on
-  `reset_session/1`, `terminate_session/1` or the agent's death.
+  stored session id with `--resume`. The holder also records the latest
+  session id the CLI reports, and resumes that one when the session has none
+  (a first turn interrupted before its id was checkpointed). It closes the
+  process on `reset_session/1` (which also clears the recorded id),
+  `terminate_session/1` or the agent's death, killing it if it does not
+  close in time.
 
     * Turns: each turn sends the prompt to the running process and translates
       its events exactly as in `:per_turn` mode. The model and tools are not
@@ -102,7 +106,9 @@ defmodule GenAgent.Backends.Claude do
     * Interrupt: when GenAgent cancels the prompt task (interrupt, watchdog or
       stop), the CLI receives the protocol `interrupt`. The process accepts
       the next prompt once the interrupted turn's result arrives; the next
-      turn waits up to 10 seconds for that, then fails.
+      turn waits up to 10 seconds for that. If it does not arrive, that turn
+      fails with a `:turn_in_flight` error and the process is closed, so the
+      turn after it starts a new process that resumes the conversation.
     * Process exit: a CLI process that exits mid-turn fails the turn with a
       `:duplex_closed` error. The session id is kept, so the next turn
       resumes it in a new process.
@@ -113,9 +119,24 @@ defmodule GenAgent.Backends.Claude do
       and `:stream_fn` are rejected with
       `{:error, {:conflicting_options, [:mode, key]}}`, and `:duplex_start_fn`
       is rejected outside `:duplex` mode.
+    * Runner: `runner: ClaudeWrapper.Runner.Forcola` selects the wrapper's
+      Forcola duplex adapter (`ClaudeWrapper.DuplexSession.Adapter.Forcola`,
+      which needs the `forcola` dependency). No runner, or
+      `ClaudeWrapper.Runner.Port`, uses the wrapper's default duplex adapter
+      (`config :claude_wrapper, :duplex_adapter`, else its Port adapter). Any
+      other runner is rejected with
+      `{:error, {:conflicting_options, [:mode, :runner]}}`.
     * Permissions: tool permission requests are denied, so give the agent a
       `:permission_mode` or `:allowed_tools` for the tools it needs, as in
       `:per_turn` mode.
+
+  Known limitation: the CLI's frames carry no turn identity, so a turn drops
+  every frame queued when its prompt is accepted, as belonging to earlier
+  (interrupted) turns. If the turn's own first frames are already queued by
+  then, because the prompt task stalled for longer than the CLI's round trip,
+  their text and tool events are lost; the turn's result is still recovered.
+  genagent/claude_wrapper_ex#383 tags frames with their turn and will remove
+  this.
   """
 
   @behaviour GenAgent.Backend
@@ -191,12 +212,17 @@ defmodule GenAgent.Backends.Claude do
 
   # Options the duplex transport cannot honor, and the duplex test seam
   # outside duplex mode.
+  # The runners a duplex transport exists for: Forcola selects the wrapper's
+  # Forcola duplex adapter, Port (or no runner) its default adapter.
+  @duplex_adapters %{ClaudeWrapper.Runner.Forcola => ClaudeWrapper.DuplexSession.Adapter.Forcola}
+  @duplex_runners [ClaudeWrapper.Runner.Port, ClaudeWrapper.Runner.Forcola]
+
   defp check_mode(opts) do
     conflict =
       if opts[:mode] == :duplex do
         Enum.find([:runner_options, :idle_timeout_ms, :stream_fn], fn key ->
           Keyword.has_key?(opts, key) and opts[key] != []
-        end)
+        end) || if(opts[:runner] not in [nil | @duplex_runners], do: :runner)
       else
         if Keyword.has_key?(opts, :duplex_start_fn), do: :duplex_start_fn
       end
@@ -218,24 +244,36 @@ defmodule GenAgent.Backends.Claude do
   end
 
   defp do_prompt(%__MODULE__{mode: :duplex} = session, prompt, checkpoint) do
-    call_opts = merge_resume(session.opts, session.session_id)
-    resumed? = Enum.any?([:resume, :continue_session, :from_pr], &Keyword.get(call_opts, &1))
-    baseline = if resumed?, do: session.usage_baseline, else: :fresh
+    # Built from the session as it is now (after any reset or checkpoint), and
+    # used only if the holder has no live process.
+    opts = session.opts
+    build = fn resume_id -> duplex_start_opts(opts, resume_id) end
 
-    with {:ok, start_opts} <- current_start_opts(session),
-         {:ok, pid, started} <- Duplex.checkout(session.duplex, start_opts) do
-      # A new process was started with call_opts[:resume]; a running one
-      # continues its own conversation.
-      resume_id = if started == :started, do: call_opts[:resume]
+    case Duplex.checkout(session.duplex, session.session_id, build) do
+      {:ok, pid, started} ->
+        # A new process was started resuming `resume_id` (which may be one the
+        # holder recorded); a running one continues its own conversation.
+        {resume_id, translate_resume_id} =
+          case started do
+            {:started, id} -> {id, merge_resume(opts, id)[:resume]}
+            :reused -> {session.session_id, nil}
+          end
 
-      stream =
-        pid
-        |> duplex_stream(prompt, turn_timeout(session.opts))
-        |> Stream.each(&checkpoint_raw(&1, checkpoint))
-        |> EventTranslator.translate_stream(usage_baseline: baseline, resume_id: resume_id)
+        call_opts = merge_resume(opts, resume_id)
+        resumed? = Enum.any?([:resume, :continue_session, :from_pr], &Keyword.get(call_opts, &1))
+        baseline = if resumed?, do: session.usage_baseline, else: :fresh
 
-      {:ok, stream, session}
-    else
+        stream =
+          session.duplex
+          |> duplex_stream(pid, prompt, turn_timeout(opts))
+          |> Stream.each(&checkpoint_raw(&1, checkpoint))
+          |> EventTranslator.translate_stream(
+            usage_baseline: baseline,
+            resume_id: translate_resume_id
+          )
+
+        {:ok, stream, session}
+
       {:error, reason} ->
         {:error, backend_error({:duplex_start_failed, start_failure_message(reason)})}
     end
@@ -269,7 +307,11 @@ defmodule GenAgent.Backends.Claude do
   @impl GenAgent.Backend
   def update_session(%__MODULE__{} = session, %{session_id: sid, raw: %{} = raw})
       when is_binary(sid) do
-    %{session | session_id: sid, usage_baseline: EventTranslator.usage_total(raw)}
+    %{
+      capture_id(session, sid)
+      | session_id: sid,
+        usage_baseline: EventTranslator.usage_total(raw)
+    }
   end
 
   def update_session(%__MODULE__{} = session, %{session_id: sid}) when is_binary(sid),
@@ -283,7 +325,18 @@ defmodule GenAgent.Backends.Claude do
   def checkpoint_session(%__MODULE__{session_id: sid} = session, sid), do: session
 
   def checkpoint_session(%__MODULE__{} = session, sid),
-    do: %{session | session_id: sid, usage_baseline: nil}
+    do: %{capture_id(session, sid) | session_id: sid, usage_baseline: nil}
+
+  # A new id means the selectors that chose the conversation have done their
+  # work: a fork has happened, and :session_id or :continue_session would pick
+  # the conversation again. Later turns resume the captured id instead, so
+  # neither a per-turn call nor a duplex restart forks again.
+  @spent_selectors [:fork_session, :session_id, :continue_session]
+
+  defp capture_id(%__MODULE__{session_id: sid} = session, sid), do: session
+
+  defp capture_id(%__MODULE__{} = session, _sid),
+    do: %{session | opts: Keyword.drop(session.opts, @spent_selectors)}
 
   if {:reset_session, 1} in GenAgent.Backend.behaviour_info(:callbacks),
     do: @impl(GenAgent.Backend)
@@ -912,19 +965,17 @@ defmodule GenAgent.Backends.Claude do
   @settle_wait_ms 10_000
   @settle_retry_ms 100
 
-  # The options a new process would start with, from the session as it is now
-  # (after any reset or checkpoint). The holder uses them only if it has no
-  # live process.
-  defp current_start_opts(session) do
-    {:ok, duplex_start_opts(session.opts, session.session_id)}
-  rescue
-    e -> {:error, {:start_raised, Exception.message(e)}}
-  end
-
-  # `resume_id` is the session id checkpointed on the session struct, or nil.
+  # Called by the holder when it starts a process. `resume_id` is the id to
+  # resume (the session's, or one the holder recorded), or nil.
   defp duplex_start_opts(opts, resume_id) do
     call_opts = merge_resume(opts, resume_id)
     {config_opts, query_opts} = Keyword.split(call_opts, @wrapper_config_keys)
+
+    adapter =
+      case Map.fetch(@duplex_adapters, call_opts[:runner]) do
+        {:ok, adapter} -> [adapter: adapter]
+        :error -> []
+      end
 
     [
       config: ClaudeWrapper.Config.new(config_opts),
@@ -932,22 +983,22 @@ defmodule GenAgent.Backends.Claude do
       cancel_on_caller_exit: true,
       # The session takes its line bound from here, not from the config.
       adapter_opts: [max_line_bytes: call_opts[:max_line_bytes]]
-    ]
+    ] ++ adapter
   end
 
   defp turn_timeout(opts), do: opts[:timeout] || :infinity
 
   # Raw events of one turn on `pid`, as `ClaudeWrapper.StreamEvent` values, so
   # the per-turn checkpoint and translation apply unchanged.
-  defp duplex_stream(pid, prompt, timeout) do
+  defp duplex_stream(holder, pid, prompt, timeout) do
     Stream.resource(
-      fn -> open_turn(pid, prompt, timeout) end,
+      fn -> open_turn(holder, pid, prompt, timeout) end,
       &next_turn_events/1,
       &close_turn/1
     )
   end
 
-  defp open_turn(pid, prompt, timeout) do
+  defp open_turn(holder, pid, prompt, timeout) do
     mref = Process.monitor(pid)
     deadline = System.monotonic_time(:millisecond) + @settle_wait_ms
 
@@ -960,8 +1011,18 @@ defmodule GenAgent.Backends.Claude do
       end
 
     case result do
-      {:ok, ref} -> {:turn, pid, mref, ref}
-      {:error, reason} -> {:failed, pid, mref, reason}
+      {:ok, ref} ->
+        {:turn, pid, mref, ref}
+
+      {:error, :turn_in_flight} ->
+        # The interrupted turn never settled, so this process would refuse
+        # every prompt. Close it; the next turn starts one that resumes the
+        # conversation.
+        Duplex.retire(holder, pid)
+        {:failed, pid, mref, :turn_in_flight}
+
+      {:error, reason} ->
+        {:failed, pid, mref, reason}
     end
   end
 
@@ -997,10 +1058,13 @@ defmodule GenAgent.Backends.Claude do
   # messages, which it sends after that reply. So every frame in the mailbox
   # when the reply is received is an earlier one.
   #
-  # The drain runs just after the reply is received, so a frame of this turn
-  # could also be drained if this process stalls for longer than the CLI's
-  # round trip. Losing its result is covered: the turn's own
-  # {:duplex_turn, ref, _} reply carries the result too (next_turn_events/1).
+  # Known gap: the drain runs just after the reply is received, so frames of
+  # this turn are drained too if they are already queued by then (this process
+  # stalled for longer than the CLI's round trip). Its result is recovered
+  # from the turn's own {:duplex_turn, ref, _} reply (next_turn_events/1), but
+  # its text and tool events are lost. Frames carry no turn identity to tell
+  # them apart; genagent/claude_wrapper_ex#383 tags frames with their turn,
+  # which is the real fix.
   defp drop_earlier_frames do
     receive do
       {:claude, _frame} -> drop_earlier_frames()
@@ -1078,12 +1142,15 @@ defmodule GenAgent.Backends.Claude do
   defp frame_stream_events(_frame), do: []
 
   # The result line as the CLI wrote it, rebuilt from the parsed fields.
+  # Result.from_json/1 turns an absent "result" into "", so "" is left out: the
+  # translator reads both alike for text, but tells a missing resume target
+  # (no "result") from other failures only when the key is absent.
   defp result_stream_event(%Result{} = result) do
     data =
       result.extra
       |> Map.merge(%{
         "type" => "result",
-        "result" => result.result,
+        "result" => if(result.result != "", do: result.result),
         "session_id" => result.session_id,
         "total_cost_usd" => result.cost_usd,
         "duration_ms" => result.duration_ms,
@@ -1104,7 +1171,7 @@ defmodule GenAgent.Backends.Claude do
   defp duplex_reason(:timeout), do: {:timeout, "the Claude turn timed out"}
 
   defp duplex_reason(:turn_in_flight),
-    do: {:turn_in_flight, "the interrupted Claude turn did not settle"}
+    do: {:turn_in_flight, "the interrupted Claude turn did not settle; its process was closed"}
 
   defp duplex_reason({:send_failed, kind}),
     do: {:duplex_send_failed, "the Claude duplex process rejected the turn (#{kind})"}
