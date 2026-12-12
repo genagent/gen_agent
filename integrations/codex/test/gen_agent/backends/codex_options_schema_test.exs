@@ -155,7 +155,7 @@ defmodule GenAgent.Backends.CodexOptionsSchemaTest do
   test "marks host- and backend-managed options internal" do
     internal = for {name, %{internal: true}} <- Codex.options_schema(), do: name
 
-    assert Enum.sort(internal) == [:ephemeral, :exec_fn, :verbose]
+    assert Enum.sort(internal) == [:duplex_start_fn, :ephemeral, :exec_fn, :verbose]
   end
 
   test "marks options affecting code, credentials and permissions sensitive" do

@@ -43,11 +43,34 @@ defmodule GenAgent.Backends.Codex do
   interrupted turn does not update the baseline, so its consumption is
   included in the next successful delta.
 
-  `terminate_session/1` has no native process to close. GenAgent cancels
-  its prompt task on interrupt, watchdog, stop, or agent death, but the
-  default Port runner closes pipes without guaranteeing that the CLI and
-  its subprocesses have exited. Choose a runner with process-group
-  termination when OS-level settlement is required.
+  In per-turn mode, GenAgent cancels its prompt task on interrupt, watchdog,
+  stop, or agent death. The default Port runner closes pipes without
+  guaranteeing that the CLI and its subprocesses have exited. Choose a
+  runner with process-group termination when OS-level settlement is required.
+
+  ## Duplex mode
+
+  Pass `mode: :duplex` to
+  use `codex app-server` with codex_wrapper 0.13 or later. The agent owns
+  one app-server session, started on its first prompt. An interrupted turn
+  has up to 10 seconds to settle before the next prompt fails. If the
+  process exits, the next prompt resumes the checkpointed thread. Reset
+  closes the process and clears the thread, and agent exit closes it.
+
+  The wrapper declines approval requests by default. Set
+  `approval_policy: :never` to prevent requests. Duplex mode treats an
+  `error` notification without a turn ID as part of the accepted turn
+  when it references that turn's thread.
+
+  Duplex rejects `:runner`, `:timeout`, `:idle_timeout_ms`, `:exec_fn`,
+  `:full_auto`, `:dangerously_bypass_approvals_and_sandbox`,
+  `:skip_git_repo_check`, `:ignore_user_config`, `:profile`, `:verbose`,
+  `:cd`, `:add_dirs`, `:search`, and `:ephemeral` with
+  `{:error, {:conflicting_options, [:mode, key]}}` when enabled. Use
+  GenAgent's watchdog for turn deadlines. Configuration overrides and
+  enabled or disabled features are set at app-server startup.
+  The test-only `:duplex_start_fn` accepts a 1-arity function and requires
+  duplex mode. The default mode is `:per_turn`.
 
   ## Options accepted by `start_session/1`
 
@@ -115,10 +138,11 @@ defmodule GenAgent.Backends.Codex do
   output (for example JSON requested via `:output_schema`) and earlier
   commentary would break parsing. Exact semantics:
 
-    * Only `Response.text` changes. Every `agent_message` still becomes a
-      `:text` event delivered to `handle_stream_event/2` and retained in
-      `Response.events`. (Core versions that expose
-      `Response.final_message` derive it from the same terminal text.)
+    * The option changes `Response.text`. Message events still reach
+      `handle_stream_event/2` and are retained in `Response.events`.
+      Duplex mode can emit multiple `:text` events for one message as
+      deltas arrive. Core versions that expose `Response.final_message`
+      derive it from the same terminal text.
     * The last message wins even when its text is empty: an empty final
       `agent_message` yields `""`.
     * A successful turn with no `agent_message` yields `""`.
@@ -154,10 +178,10 @@ defmodule GenAgent.Backends.Codex do
 
   require Logger
 
-  alias CodexWrapper.{Config, Exec, ExecResume, Runner}
+  alias CodexWrapper.{Config, DuplexSession, Exec, ExecResume, Runner}
   alias GenAgent.Backend.Error
-  alias GenAgent.Backends.Codex.{EventTranslator, ResumeStream}
-  @compile {:no_warn_undefined, Error}
+  alias GenAgent.Backends.Codex.{Duplex, DuplexEventTranslator, EventTranslator, ResumeStream}
+  @compile {:no_warn_undefined, [Error, DuplexSession]}
 
   @config_keys [:binary, :working_dir, :env, :timeout, :idle_timeout_ms, :runner, :release_env]
   @unsupported_resume_keys [:cd, :add_dirs, :search, :ephemeral]
@@ -183,7 +207,20 @@ defmodule GenAgent.Backends.Codex do
   # Accepted only as no-ops when false or nil.
   @noop_keys [:ephemeral, :verbose]
   # Accepted by start_session/1 but handled before the config/exec split.
-  @backend_keys [:cwd, :exec_fn, :response_text]
+  @backend_keys [:cwd, :exec_fn, :response_text, :mode, :duplex_start_fn]
+  @duplex_conflicts [
+    :runner,
+    :timeout,
+    :idle_timeout_ms,
+    :exec_fn,
+    :full_auto,
+    :dangerously_bypass_approvals_and_sandbox,
+    :skip_git_repo_check,
+    :ignore_user_config,
+    :profile,
+    :verbose
+    | @unsupported_resume_keys
+  ]
   # Every key start_session/1 accepts; options_schema/0 must describe each.
   @accepted_keys @config_keys ++ @exec_keys ++ @backend_keys ++ @noop_keys
   @unsupported_keys [
@@ -236,11 +273,14 @@ defmodule GenAgent.Backends.Codex do
       {:atom, @response_text_modes, "Which agent messages make up the response text."},
     ephemeral: {:boolean, nil, "Cannot be enabled: the backend resumes threads."},
     verbose: {:boolean, nil, "Cannot be enabled: the CLI has no verbose flag."},
+    mode:
+      {:atom, [:per_turn, :duplex], "Whether to run one CLI per turn or reuse an app-server."},
+    duplex_start_fn: {:any, nil, "1-arity function replacing the duplex launch, for tests."},
     exec_fn: {:any, nil, "2-arity function replacing the CLI dispatch, for tests."}
   ]
 
   # Set by the backend or the host, never by users.
-  @internal_keys [:exec_fn | @noop_keys]
+  @internal_keys [:exec_fn, :duplex_start_fn | @noop_keys]
 
   # Affect endpoints, credentials, code that runs, files accessed or permissions.
   @secret_options [:config_overrides, :env]
@@ -269,6 +309,7 @@ defmodule GenAgent.Backends.Codex do
     :config,
     :exec_opts,
     :exec_fn,
+    :duplex,
     thread_id: nil,
     usage_total: %{},
     response_text: :all_messages
@@ -278,6 +319,7 @@ defmodule GenAgent.Backends.Codex do
           config: Config.t(),
           exec_opts: keyword(),
           exec_fn: (String.t(), t() -> {:ok, Enumerable.t()} | {:error, term()}),
+          duplex: pid() | nil,
           thread_id: String.t() | nil,
           usage_total: EventTranslator.usage_total(),
           response_text: EventTranslator.response_text()
@@ -295,7 +337,7 @@ defmodule GenAgent.Backends.Codex do
          values: values,
          doc: doc,
          internal: name in @internal_keys,
-         nullable: name != :exec_fn,
+         nullable: name not in [:exec_fn, :duplex_start_fn],
          sensitive: name in @sensitive_keys,
          secret: name in @secret_options
        }}
@@ -310,9 +352,12 @@ defmodule GenAgent.Backends.Codex do
     with :ok <- check_options(opts) do
       if opts[:cwd], do: Logger.warning(":cwd is deprecated; use :working_dir")
 
+      {mode, opts} = Keyword.pop(opts, :mode)
+      {start_fn, opts} = Keyword.pop(opts, :duplex_start_fn)
       {exec_fn, opts} = Keyword.pop(opts, :exec_fn, &default_exec/2)
       {response_text, opts} = Keyword.pop(opts, :response_text)
       opts = opts |> normalize_cwd() |> drop_disabled_options()
+      opts = if mode == :duplex, do: Keyword.drop(opts, @duplex_conflicts), else: opts
       {config_opts, exec_opts} = Keyword.split(opts, @config_keys)
 
       config_opts =
@@ -320,16 +365,29 @@ defmodule GenAgent.Backends.Codex do
           key in [:runner, :release_env] and is_nil(value)
         end)
 
-      {:ok,
-       %__MODULE__{
-         config: Config.new(config_opts),
-         exec_opts: Enum.reject(exec_opts, fn {_key, value} -> is_nil(value) end),
-         exec_fn: exec_fn,
-         usage_total: EventTranslator.zero_usage_total(),
-         response_text: response_text || :all_messages
-       }}
+      with {:ok, duplex} <- start_duplex(mode, start_fn) do
+        {:ok,
+         %__MODULE__{
+           config: Config.new(config_opts),
+           exec_opts: Enum.reject(exec_opts, fn {_key, value} -> is_nil(value) end),
+           exec_fn: exec_fn,
+           duplex: duplex,
+           usage_total: EventTranslator.zero_usage_total(),
+           response_text: response_text || :all_messages
+         }}
+      end
     end
   end
+
+  defp start_duplex(:duplex, start_fn) do
+    if Code.ensure_loaded?(DuplexSession) do
+      Duplex.start(self(), start_fn || (&DuplexSession.start_link/1))
+    else
+      {:error, {:unsupported_option, :mode}}
+    end
+  end
+
+  defp start_duplex(_mode, _start_fn), do: {:ok, nil}
 
   # Older supported core versions do not declare this optional callback.
   if {:check_options, 1} in GenAgent.Backend.behaviour_info(:callbacks),
@@ -337,7 +395,8 @@ defmodule GenAgent.Backends.Codex do
 
   def check_options(opts) do
     if Keyword.keyword?(opts) do
-      with :ok <- check_keys(opts),
+      with :ok <- check_mode(opts),
+           :ok <- check_keys(opts),
            :ok <- validate_approval_policy(opts[:approval_policy]),
            :ok <- validate_sandbox(opts[:sandbox]),
            :ok <- validate_working_dir(Keyword.get(opts, :working_dir, opts[:cwd])),
@@ -362,6 +421,35 @@ defmodule GenAgent.Backends.Codex do
     do_prompt(session, prompt, checkpoint)
   end
 
+  defp do_prompt(%{duplex: holder} = session, prompt, checkpoint) when is_pid(holder) do
+    checkpoint = &checkpoint_present_id(&1, checkpoint)
+    opts = session.exec_opts
+
+    start_opts = [
+      config: session.config,
+      thread_id: session.thread_id,
+      thread_params: duplex_thread_params(session),
+      extra_args: duplex_extra_args(opts),
+      stderr_capture_bytes: 0
+    ]
+
+    with {:ok, input, params} <- duplex_turn(prompt, opts, session.config),
+         {:ok, pid} <- Duplex.checkout(holder, start_opts, self()),
+         %{"thread" => %{"id" => thread_id}} = thread <- DuplexSession.thread(pid),
+         :ok <- checkpoint.(thread_id) do
+      stream =
+        pid
+        |> Duplex.stream(input, params, thread_id, checkpoint)
+        |> DuplexEventTranslator.translate(thread_id, thread["model"], session)
+
+      {:ok, stream, %{session | thread_id: thread_id}}
+    else
+      {:error, reason} -> {:error, backend_error(reason)}
+    end
+  catch
+    :exit, _reason -> {:error, backend_error({:duplex_closed, :session_down})}
+  end
+
   defp do_prompt(session, prompt, checkpoint) do
     case session.exec_fn.(prompt, session) do
       {:ok, json_events} ->
@@ -382,6 +470,61 @@ defmodule GenAgent.Backends.Codex do
   rescue
     e -> {:error, backend_error({:exec_fn_raised, Exception.message(e)})}
   end
+
+  defp duplex_thread_params(session) do
+    %{}
+    |> put_protocol("cwd", expand_working_dir(session.config.working_dir))
+    |> put_protocol("sandbox", kebab_case(session.exec_opts[:sandbox]))
+    |> Map.merge(duplex_model_params(session.exec_opts))
+  end
+
+  defp duplex_extra_args(opts) do
+    for {key, flag} <- [
+          config_overrides: "--config",
+          enabled_features: "--enable",
+          disabled_features: "--disable"
+        ],
+        value <- opts[key] || [],
+        do: flag <> "=" <> value
+  end
+
+  defp duplex_turn(prompt, opts, config) do
+    images =
+      for name <- opts[:images] || [] do
+        %{"type" => "localImage", "path" => Path.expand(name, config.working_dir || File.cwd!())}
+      end
+
+    with {:ok, schema} <- read_output_schema(opts[:output_schema], config.working_dir) do
+      params = put_protocol(duplex_model_params(opts), "outputSchema", schema)
+      {:ok, [%{"type" => "text", "text" => prompt} | images], params}
+    end
+  end
+
+  defp read_output_schema(nil, _cwd), do: {:ok, nil}
+
+  defp read_output_schema(path, cwd) do
+    with {:ok, json} <- File.read(Path.expand(path, cwd || File.cwd!())),
+         {:ok, %{} = schema} <- Jason.decode(json) do
+      {:ok, schema}
+    else
+      _ -> {:error, {:invalid_output_schema, :unreadable_or_invalid}}
+    end
+  end
+
+  defp duplex_model_params(opts) do
+    %{}
+    |> put_protocol("model", opts[:model])
+    |> put_protocol("approvalPolicy", kebab_case(opts[:approval_policy]))
+  end
+
+  defp expand_working_dir(nil), do: nil
+  defp expand_working_dir(cwd), do: Path.expand(cwd)
+
+  defp kebab_case(nil), do: nil
+  defp kebab_case(value), do: value |> Atom.to_string() |> String.replace("_", "-")
+
+  defp put_protocol(params, _key, nil), do: params
+  defp put_protocol(params, key, value), do: Map.put(params, key, value)
 
   defp backend_error(reason) do
     if Code.ensure_loaded?(Error),
@@ -414,7 +557,9 @@ defmodule GenAgent.Backends.Codex do
     do: @impl(GenAgent.Backend)
 
   def reset_session(%__MODULE__{} = session) do
-    {:ok, %{session | thread_id: nil, usage_total: EventTranslator.zero_usage_total()}}
+    with :ok <- if(session.duplex, do: Duplex.reset(session.duplex), else: :ok) do
+      {:ok, %{session | thread_id: nil, usage_total: EventTranslator.zero_usage_total()}}
+    end
   end
 
   @impl GenAgent.Backend
@@ -426,6 +571,7 @@ defmodule GenAgent.Backends.Codex do
   end
 
   @impl GenAgent.Backend
+  def terminate_session(%__MODULE__{duplex: pid}) when is_pid(pid), do: Duplex.stop(pid)
   def terminate_session(%__MODULE__{}), do: :ok
 
   defp checkpoint_raw(_event, nil), do: :ok
@@ -439,6 +585,7 @@ defmodule GenAgent.Backends.Codex do
 
   defp checkpoint_raw(_event, _checkpoint), do: :ok
 
+  defp checkpoint_present_id(_id, nil), do: :ok
   defp checkpoint_present_id(nil, _checkpoint), do: :ok
 
   defp checkpoint_present_id(id, checkpoint) do
@@ -575,6 +722,31 @@ defmodule GenAgent.Backends.Codex do
     end)
   end
 
+  defp check_mode(opts) do
+    case opts[:mode] do
+      :duplex ->
+        Enum.find_value(opts, :ok, fn {key, value} ->
+          if key in @duplex_conflicts and not duplex_noop?(key, value),
+            do: {:error, {:conflicting_options, [:mode, key]}}
+        end)
+
+      mode when mode in [nil, :per_turn] ->
+        if Keyword.has_key?(opts, :duplex_start_fn),
+          do: {:error, {:conflicting_options, [:mode, :duplex_start_fn]}},
+          else: :ok
+
+      mode ->
+        {:error, {:invalid_option, :mode, mode}}
+    end
+  end
+
+  defp duplex_noop?(:exec_fn, _value), do: false
+  defp duplex_noop?(_key, nil), do: true
+  defp duplex_noop?(key, false) when key in @boolean_keys or key in @noop_keys, do: true
+  defp duplex_noop?(:search, false), do: true
+  defp duplex_noop?(:add_dirs, []), do: true
+  defp duplex_noop?(_key, _value), do: false
+
   defp check_keys(opts) do
     Enum.find_value(opts, :ok, fn {key, value} -> key_error(key, value) end)
   end
@@ -607,6 +779,7 @@ defmodule GenAgent.Backends.Codex do
   defp redact_secret_entries([entry | rest]), do: [entry | redact_secret_entries(rest)]
   defp redact_secret_entries(tail), do: tail
 
+  defp valid_type?(:duplex_start_fn, value), do: is_function(value, 1)
   defp valid_type?(:exec_fn, value), do: is_function(value, 2)
   defp valid_type?(_key, nil), do: true
   defp valid_type?(key, value) when key in @string_keys, do: is_binary(value)
