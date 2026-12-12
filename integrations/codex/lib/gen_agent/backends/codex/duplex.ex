@@ -28,9 +28,9 @@ defmodule GenAgent.Backends.Codex.Duplex do
     :exit, _reason -> :ok
   end
 
-  def stream(pid, prompt, params, thread_id, checkpoint) do
+  def stream(holder, {pid, interrupted?}, prompt, params, thread_id, checkpoint) do
     Stream.resource(
-      fn -> {Process.monitor(pid), accept_turn(pid, prompt, params)} end,
+      fn -> {Process.monitor(pid), accept_turn(holder, pid, prompt, params)} end,
       fn
         {ref, :done} ->
           {:halt, {ref, :done}}
@@ -39,7 +39,7 @@ defmodule GenAgent.Backends.Codex.Duplex do
           {[{:error, reason}], {ref, :done}}
 
         {ref, {:ok, turn_id}} = state ->
-          case receive_event(pid, ref, thread_id, turn_id, checkpoint) do
+          case receive_event(pid, ref, thread_id, turn_id, checkpoint, interrupted?) do
             {events, :open} -> {events, state}
             {events, :done} -> {events, {ref, :done}}
           end
@@ -48,7 +48,24 @@ defmodule GenAgent.Backends.Codex.Duplex do
     )
   end
 
-  defp accept_turn(pid, prompt, params) do
+  defp accept_turn(holder, pid, prompt, params) do
+    case subscribe_and_start(pid, prompt, params) do
+      {:error, {:timeout, stage}} = error when stage in [:duplex_start, :duplex_settling] ->
+        GenServer.call(holder, {:recycle, pid}, @call_timeout)
+        error
+
+      {:ok, _turn_id} = accepted ->
+        GenServer.cast(holder, {:accepted, pid, self()})
+        accepted
+
+      error ->
+        error
+    end
+  catch
+    :exit, _reason -> {:error, {:duplex_closed, :holder_down}}
+  end
+
+  defp subscribe_and_start(pid, prompt, params) do
     with :ok <- DuplexSession.subscribe(pid), do: start_turn(pid, prompt, params, nil)
   catch
     :exit, {:timeout, _} -> {:error, {:timeout, :duplex_start}}
@@ -79,7 +96,7 @@ defmodule GenAgent.Backends.Codex.Duplex do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  defp receive_event(pid, ref, thread_id, turn_id, checkpoint) do
+  defp receive_event(pid, ref, thread_id, turn_id, checkpoint, interrupted?) do
     receive do
       {:codex,
        {:turn_completed,
@@ -93,7 +110,7 @@ defmodule GenAgent.Backends.Codex.Duplex do
         if is_nil(id) and notice_thread == thread_id, do: checkpoint.(thread_id)
 
         if notice_thread == thread_id and
-             (id == turn_id or (is_nil(id) and method == "error")),
+             (id == turn_id or (is_nil(id) and method == "error" and not interrupted?)),
            do: {[event], :open},
            else: {[], :open}
 
@@ -125,7 +142,14 @@ defmodule GenAgent.Backends.Codex.Duplex do
     Process.flag(:trap_exit, true)
 
     {:ok,
-     %{agent_ref: Process.monitor(agent), start_fn: start_fn, pid: nil, pid_ref: nil, caller: nil}}
+     %{
+       agent_ref: Process.monitor(agent),
+       start_fn: start_fn,
+       pid: nil,
+       pid_ref: nil,
+       caller: nil,
+       interrupted?: false
+     }}
   end
 
   @impl true
@@ -135,7 +159,8 @@ defmodule GenAgent.Backends.Codex.Duplex do
 
     case ensure_session(state, opts) do
       {:ok, state} ->
-        {:reply, {:ok, state.pid}, %{state | caller: {caller, Process.monitor(caller)}}}
+        {:reply, {:ok, state.pid, state.interrupted?},
+         %{state | caller: {caller, Process.monitor(caller)}}}
 
       {:error, reason, state} ->
         {:reply, {:error, reason}, state}
@@ -144,16 +169,24 @@ defmodule GenAgent.Backends.Codex.Duplex do
 
   def handle_call(:reset, _from, state), do: {:reply, :ok, close(state)}
 
+  def handle_call({:recycle, pid}, _from, %{pid: pid} = state), do: {:reply, :ok, close(state)}
+  def handle_call({:recycle, _pid}, _from, state), do: {:reply, :ok, state}
+
+  @impl true
+  def handle_cast({:accepted, pid, caller}, %{pid: pid, caller: {caller, _}} = state),
+    do: {:noreply, %{state | interrupted?: false}}
+
+  def handle_cast({:accepted, _pid, _caller}, state), do: {:noreply, state}
+
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{agent_ref: ref} = state),
     do: {:stop, :normal, state}
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{pid_ref: ref} = state),
-    do: {:noreply, %{state | pid: nil, pid_ref: nil}}
+    do: {:noreply, %{state | pid: nil, pid_ref: nil, interrupted?: false}}
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, %{caller: {pid, ref}} = state) do
-    interrupt(state.pid)
-    {:noreply, %{state | caller: nil}}
+    {:noreply, %{interrupt(state) | caller: nil}}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -169,10 +202,19 @@ defmodule GenAgent.Backends.Codex.Duplex do
 
       case start_session(state.start_fn, Keyword.put(opts, :owner, self())) do
         {:ok, pid} -> {:ok, %{state | pid: pid, pid_ref: Process.monitor(pid)}}
-        {:error, reason} -> {:error, {:duplex_start_failed, reason}, state}
+        {:error, reason} -> {:error, start_error(reason, opts[:thread_id]), state}
       end
     end
   end
+
+  defp start_error({:rpc_error, %{"code" => -32_600, "message" => message}} = reason, id)
+       when is_binary(id) do
+    if message == "no rollout found for thread id #{id}",
+      do: {:session_not_found, id},
+      else: {:duplex_start_failed, reason}
+  end
+
+  defp start_error(reason, _id), do: {:duplex_start_failed, reason}
 
   defp start_session(start_fn, opts) do
     case start_fn.(opts) do
@@ -189,26 +231,28 @@ defmodule GenAgent.Backends.Codex.Duplex do
   defp release_caller(%{caller: {_caller, ref}} = state) do
     # A superseded prompt task may still be exiting. Interrupt is a no-op if
     # its turn already completed.
-    interrupt(state.pid)
     Process.demonitor(ref, [:flush])
-    %{state | caller: nil}
+    %{interrupt(state) | caller: nil}
   end
 
   defp release_caller(state), do: state
 
-  defp interrupt(nil), do: :ok
+  defp interrupt(%{pid: nil} = state), do: state
 
-  defp interrupt(pid) do
-    DuplexSession.interrupt(pid, 1_000)
+  defp interrupt(state) do
+    case DuplexSession.interrupt(state.pid, 1_000) do
+      {:error, :no_active_turn} -> state
+      _ -> %{state | interrupted?: true}
+    end
   catch
-    :exit, _reason -> :ok
+    :exit, _reason -> %{state | interrupted?: true}
   end
 
   defp close(state) do
     if state.caller, do: Process.demonitor(elem(state.caller, 1), [:flush])
     if state.pid_ref, do: Process.demonitor(state.pid_ref, [:flush])
     if state.pid, do: close_session(state.pid)
-    %{state | pid: nil, pid_ref: nil, caller: nil}
+    %{state | pid: nil, pid_ref: nil, caller: nil, interrupted?: false}
   end
 
   defp close_session(pid) do
