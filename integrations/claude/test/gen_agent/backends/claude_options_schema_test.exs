@@ -118,7 +118,14 @@ defmodule GenAgent.Backends.ClaudeOptionsSchemaTest do
     internal = for {name, %{internal: true}} <- Claude.options_schema(), do: name
 
     assert Enum.sort(internal) ==
-             [:continue_session, :no_session_persistence, :resume, :session_id, :stream_fn]
+             [
+               :continue_session,
+               :duplex_start_fn,
+               :no_session_persistence,
+               :resume,
+               :session_id,
+               :stream_fn
+             ]
   end
 
   test "marks options affecting code, credentials and permissions sensitive" do
