@@ -82,9 +82,6 @@ defmodule GenAgent.Backends.Codex.Duplex do
       {:error, {:session_exit, reason}} ->
         {:error, {:duplex_closed, reason}}
 
-      {:ok, id} when not is_binary(id) ->
-        {:error, {:duplex_start_failed, :missing_turn_id}}
-
       outcome ->
         outcome
     end
