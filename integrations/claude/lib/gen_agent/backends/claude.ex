@@ -163,9 +163,7 @@ defmodule GenAgent.Backends.Claude do
 
   # The holder is started in the calling (agent) process and monitors it.
   defp start_duplex(session, start_fn) do
-    opts = session.opts
-
-    with {:ok, holder} <- Duplex.start(self(), &duplex_start_opts(opts, &1), start_fn) do
+    with {:ok, holder} <- Duplex.start(self(), start_fn) do
       {:ok, %{session | mode: :duplex, duplex: holder}}
     end
   end
@@ -224,20 +222,20 @@ defmodule GenAgent.Backends.Claude do
     resumed? = Enum.any?([:resume, :continue_session, :from_pr], &Keyword.get(call_opts, &1))
     baseline = if resumed?, do: session.usage_baseline, else: :fresh
 
-    case Duplex.checkout(session.duplex, session.session_id) do
-      {:ok, pid, started} ->
-        # A new process was started with call_opts[:resume]; a running one
-        # continues its own conversation.
-        resume_id = if started == :started, do: call_opts[:resume]
+    with {:ok, start_opts} <- current_start_opts(session),
+         {:ok, pid, started} <- Duplex.checkout(session.duplex, start_opts) do
+      # A new process was started with call_opts[:resume]; a running one
+      # continues its own conversation.
+      resume_id = if started == :started, do: call_opts[:resume]
 
-        stream =
-          pid
-          |> duplex_stream(prompt, turn_timeout(session.opts))
-          |> Stream.each(&checkpoint_raw(&1, checkpoint))
-          |> EventTranslator.translate_stream(usage_baseline: baseline, resume_id: resume_id)
+      stream =
+        pid
+        |> duplex_stream(prompt, turn_timeout(session.opts))
+        |> Stream.each(&checkpoint_raw(&1, checkpoint))
+        |> EventTranslator.translate_stream(usage_baseline: baseline, resume_id: resume_id)
 
-        {:ok, stream, session}
-
+      {:ok, stream, session}
+    else
       {:error, reason} ->
         {:error, backend_error({:duplex_start_failed, start_failure_message(reason)})}
     end
@@ -914,8 +912,16 @@ defmodule GenAgent.Backends.Claude do
   @settle_wait_ms 10_000
   @settle_retry_ms 100
 
-  # Called by the holder each time it starts a process. `resume_id` is the
-  # session id checkpointed on the session struct, or nil.
+  # The options a new process would start with, from the session as it is now
+  # (after any reset or checkpoint). The holder uses them only if it has no
+  # live process.
+  defp current_start_opts(session) do
+    {:ok, duplex_start_opts(session.opts, session.session_id)}
+  rescue
+    e -> {:error, {:start_raised, Exception.message(e)}}
+  end
+
+  # `resume_id` is the session id checkpointed on the session struct, or nil.
   defp duplex_start_opts(opts, resume_id) do
     call_opts = merge_resume(opts, resume_id)
     {config_opts, query_opts} = Keyword.split(call_opts, @wrapper_config_keys)
@@ -948,7 +954,7 @@ defmodule GenAgent.Backends.Claude do
     result =
       try do
         :ok = DuplexSession.subscribe(pid)
-        send_turn(pid, prompt, timeout, deadline, false)
+        send_turn(pid, prompt, timeout, deadline)
       catch
         :exit, _reason -> {:error, :closed}
       end
@@ -959,17 +965,17 @@ defmodule GenAgent.Backends.Claude do
     end
   end
 
-  defp send_turn(pid, prompt, timeout, deadline, waited?) do
+  defp send_turn(pid, prompt, timeout, deadline) do
     case DuplexSession.send_async(pid, prompt, timeout) do
       {:ok, ref} ->
-        if waited?, do: drop_leftover_result()
+        drop_earlier_frames()
         {:ok, ref}
 
       {:error, %ClaudeWrapper.Error{kind: :turn_in_flight}} ->
         # An interrupted turn is waiting for its result.
         if System.monotonic_time(:millisecond) < deadline do
           Process.sleep(@settle_retry_ms)
-          send_turn(pid, prompt, timeout, deadline, true)
+          send_turn(pid, prompt, timeout, deadline)
         else
           {:error, :turn_in_flight}
         end
@@ -984,13 +990,20 @@ defmodule GenAgent.Backends.Claude do
     :exit, _reason -> {:error, :closed}
   end
 
-  # This process subscribed while an interrupted turn was pending, so it
-  # received that turn's frames and result. The session broadcast them before
-  # it answered the send, so they are in the mailbox ahead of this turn's.
-  defp drop_leftover_result do
+  # Frames that reached this process between subscribe and the send's reply
+  # belong to earlier turns: an interrupted turn settling, or a turn the CLI
+  # started on its own. The session writes the prompt and replies to
+  # send_async in one call, and handles the CLI's output for it only in later
+  # messages, which it sends after that reply. So every frame in the mailbox
+  # when the reply is received is an earlier one.
+  #
+  # The drain runs just after the reply is received, so a frame of this turn
+  # could also be drained if this process stalls for longer than the CLI's
+  # round trip. Losing its result is covered: the turn's own
+  # {:duplex_turn, ref, _} reply carries the result too (next_turn_events/1).
+  defp drop_earlier_frames do
     receive do
-      {:claude, {:result, _result}} -> :ok
-      {:claude, _frame} -> drop_leftover_result()
+      {:claude, _frame} -> drop_earlier_frames()
     after
       0 -> :ok
     end
@@ -1007,8 +1020,12 @@ defmodule GenAgent.Backends.Claude do
       {:duplex_turn, ^ref, {:error, error}} ->
         {[duplex_error_event(turn_error(error))], {:done, pid, mref}}
 
-      # A result is broadcast before the turn's reply, so this is not expected.
-      {:duplex_turn, ^ref, {:ok, _result}} ->
+      # The session broadcasts the result before this reply, so this arrives
+      # first only if the result frame was drained (see drop_earlier_frames/0).
+      {:duplex_turn, ^ref, {:ok, %Result{} = result}} ->
+        {[result_stream_event(result)], {:done, pid, mref}}
+
+      {:duplex_turn, ^ref, {:ok, _other}} ->
         {:halt, {:done, pid, mref}}
 
       {:DOWN, ^mref, :process, ^pid, _reason} ->
