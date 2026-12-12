@@ -226,6 +226,11 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
     # replies. Like the real session, which sees the CLI's output for the
     # prompt only after a round trip, it sends the `fresh` frames and then the
     # turn's {:duplex_turn, ref, {:ok, result}} reply a little later.
+    #
+    # With `queued: true` it instead suspends the caller, replies, sends the
+    # fresh frames and the turn's reply, and resumes it: the caller then finds
+    # this turn's frames already queued behind the send's reply, as after a
+    # stall longer than the CLI's round trip.
     defmodule ScriptedSession do
       use GenServer
 
@@ -238,15 +243,28 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       def handle_call({:send_async, _prompt, caller, _timeout}, from, script) do
         ref = make_ref()
         Enum.each(script.stale, &send(caller, {:claude, &1}))
-        GenServer.reply(from, {:ok, ref})
-        Process.send_after(self(), {:cli_output, caller, ref}, 50)
+
+        if script[:queued] do
+          :erlang.suspend_process(caller)
+          GenServer.reply(from, {:ok, ref})
+          cli_output(caller, ref, script)
+          :erlang.resume_process(caller)
+        else
+          GenServer.reply(from, {:ok, ref})
+          Process.send_after(self(), {:cli_output, caller, ref}, 50)
+        end
+
         {:noreply, script}
       end
 
       def handle_info({:cli_output, caller, ref}, script) do
+        cli_output(caller, ref, script)
+        {:noreply, script}
+      end
+
+      defp cli_output(caller, ref, script) do
         Enum.each(script.fresh, &send(caller, {:claude, &1}))
         send(caller, {:duplex_turn, ref, {:ok, script.reply}})
-        {:noreply, script}
       end
     end
 
@@ -258,27 +276,92 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
     defp result(text, session_id),
       do: %ClaudeWrapper.Result{result: text, session_id: session_id}
 
-    test "a result already in the mailbox when the send succeeds is not this turn's",
-         context do
+    defp assistant(text, call_id) do
+      content = [
+        %{"type" => "text", "text" => text},
+        %{"type" => "tool_use", "id" => call_id, "name" => "Read", "input" => %{}}
+      ]
+
+      {:assistant, %{"type" => "assistant", "message" => %{"content" => content}}}
+    end
+
+    defp text_delta(text) do
+      {:stream_event,
+       %{
+         "type" => "stream_event",
+         "event" => %{
+           "type" => "content_block_delta",
+           "index" => 0,
+           "delta" => %{"type" => "text_delta", "text" => text}
+         }
+       }}
+    end
+
+    defp stale_frames do
+      [text_delta("STALE"), assistant("STALE", "stale-call"), {:result, result("STALE", "s")}]
+    end
+
+    defp fresh_frames do
+      [
+        {:system_init, "fresh-session"},
+        assistant("FRESH", "fresh-call"),
+        {:result, result("FRESH", "fresh-session")}
+      ]
+    end
+
+    # Every stream event the agent passed to the observer.
+    defp observed do
+      receive do
+        {:stream_event, kind, data} -> [{kind, data} | observed()]
+      after
+        0 -> []
+      end
+    end
+
+    test "an earlier turn's frames already in the mailbox are not this turn's", context do
       # The interrupted turn settled after subscribe but before the first
       # send_async, which therefore succeeded without a :turn_in_flight retry.
       name =
         scripted(context, %{
-          stale: [
-            {:system_init, "fresh-session"},
-            {:assistant, %{"type" => "assistant", "message" => %{"content" => []}}},
-            {:result, result("stale", "fresh-session")}
-          ],
-          fresh: [
-            {:system_init, "fresh-session"},
-            {:result, result("fresh", "fresh-session")}
-          ],
-          reply: result("fresh", "fresh-session")
+          stale: stale_frames(),
+          fresh: fresh_frames(),
+          reply: result("FRESH", "fresh-session")
         })
 
       assert {:ok, reply} = GenAgent.ask(name, "hello")
-      assert reply.text == "fresh"
+      assert reply.text == "FRESH"
       assert reply.session_id == "fresh-session"
+      refute inspect(reply) =~ "STALE"
+      refute inspect(reply) =~ "stale-call"
+      assert inspect(reply.events) =~ "fresh-call"
+
+      events = observed()
+      refute inspect(events) =~ "STALE"
+      refute inspect(events) =~ "stale-call"
+      assert inspect(events) =~ "fresh-call"
+    end
+
+    # Fails: the drain cannot tell this turn's queued frames from earlier ones,
+    # so it drops them; only the result comes back, from the turn's reply.
+    # genagent/claude_wrapper_ex#383 tags frames with their turn, the real fix.
+    @tag :known_gap
+    test "this turn's frames queued before the turn is read build its response", context do
+      name =
+        scripted(context, %{
+          stale: stale_frames(),
+          fresh: fresh_frames(),
+          reply: result("FRESH", "fresh-session"),
+          queued: true
+        })
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.text == "FRESH"
+      refute inspect(reply) =~ "STALE"
+      assert inspect(reply.events) =~ "fresh-call"
+
+      events = observed()
+      refute inspect(events) =~ "STALE"
+      assert inspect(events) =~ "fresh-call"
     end
 
     test "the turn's reply completes the turn when its result frame is missing", context do
@@ -292,6 +375,177 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       assert {:ok, reply} = GenAgent.ask(name, "hello")
       assert reply.text == "from-reply"
       assert reply.session_id == "reply-session"
+    end
+  end
+
+  describe "unsettled interrupt" do
+    # The next turn waits the full 10 s settle window before it fails.
+    @tag timeout: 60_000
+    test "closes the process, and the next turn resumes in a new one", context do
+      name = start_agent(context)
+
+      task = Task.async(fn -> GenAgent.ask(name, "get stuck") end)
+      assert_receive {:stream_event, :text, %{text: "waiting"}}, 5_000
+      assert_receive {:duplex_started, pid, _opts}
+
+      GenAgent.interrupt(name)
+      assert {:error, :interrupted} = Task.await(task)
+
+      assert {:error, %{kind: :turn_in_flight}} = GenAgent.ask(name, "hello")
+      refute Process.alive?(pid)
+      assert [old_os_pid] = cli_pids(context.dir)
+      eventually(fn -> live_cli_pids(context.dir) == [] end)
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.text =~ "turn=1"
+      assert reply.session_id == @session
+      assert [^old_os_pid, new_os_pid] = cli_pids(context.dir)
+      assert flag_value(argv(context.dir, new_os_pid), "--resume") == @session
+    end
+  end
+
+  describe "recorded session id" do
+    test "a first turn interrupted before reading its init resumes the CLI's id", context do
+      name = start_agent(context)
+
+      task = Task.async(fn -> GenAgent.ask(name, "late-init please") end)
+      assert_receive {:duplex_started, pid, _opts}, 5_000
+      eventually(fn -> cli_pids(context.dir) != [] end)
+      [os_pid] = cli_pids(context.dir)
+      # Interrupt once the CLI has the prompt, 0.3 s before it writes its init.
+      eventually(fn -> File.exists?(Path.join(context.dir, "received.#{os_pid}")) end)
+      GenAgent.interrupt(name)
+      assert {:error, :interrupted} = Task.await(task)
+
+      # The turn never read the init frame, so nothing was checkpointed...
+      {_state, data} = :sys.get_state(GenAgent.whereis(name))
+      assert data.backend_session.session_id == nil
+
+      # ...but the holder recorded the CLI's id.
+      holder = holder(name)
+      eventually(fn -> :sys.get_state(holder).session_id == @session end)
+
+      System.cmd("kill", ["-9", os_pid])
+      eventually(fn -> not Process.alive?(pid) end)
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.session_id == @session
+      assert [^os_pid, new_os_pid] = cli_pids(context.dir)
+      assert flag_value(argv(context.dir, new_os_pid), "--resume") == @session
+    end
+  end
+
+  describe "missing resume target" do
+    test "is :session_not_found, and the next turn starts fresh", context do
+      id = "missing-session"
+      name = start_agent(context, resume: id)
+
+      # As the per-turn conformance test for a missing resume target asserts.
+      assert {:error, reason} = GenAgent.ask(name, "hello")
+      assert %{kind: :session_not_found, retryable?: false, raw: %{session_id: ^id}} = reason
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.session_id == @session
+      assert [first_os_pid, second_os_pid] = cli_pids(context.dir)
+      assert flag_value(argv(context.dir, first_os_pid), "--resume") == id
+      refute "--resume" in argv(context.dir, second_os_pid)
+    end
+  end
+
+  describe "fork_session" do
+    test "forks once; a restarted process resumes the fork", context do
+      name = start_agent(context, resume: "old-id", fork_session: true)
+
+      assert {:ok, first} = GenAgent.ask(name, "hello")
+      assert first.session_id == "forked-session"
+      assert_receive {:duplex_started, pid, _opts}
+      assert [first_os_pid] = cli_pids(context.dir)
+      first_argv = argv(context.dir, first_os_pid)
+      assert flag_value(first_argv, "--resume") == "old-id"
+      assert "--fork-session" in first_argv
+
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+
+      assert {:ok, second} = GenAgent.ask(name, "hello")
+      assert second.session_id == "forked-session"
+      assert [_first, second_os_pid] = cli_pids(context.dir)
+      second_argv = argv(context.dir, second_os_pid)
+      assert flag_value(second_argv, "--resume") == "forked-session"
+      refute "--fork-session" in second_argv
+    end
+
+    test "per turn, forks once and later turns resume the fork" do
+      name = "claude-per-turn-#{System.unique_integer([:positive])}"
+      test = self()
+
+      stream_fn = fn _prompt, opts ->
+        send(test, {:turn_opts, opts})
+        data = %{"type" => "result", "result" => "ok", "session_id" => "forked"}
+        [%ClaudeWrapper.StreamEvent{type: "result", data: data}]
+      end
+
+      {:ok, _pid} =
+        GenAgent.start_agent(Agent,
+          name: name,
+          backend: Claude,
+          observer: test,
+          stream_fn: stream_fn,
+          resume: "old-id",
+          fork_session: true
+        )
+
+      on_exit(fn -> if GenAgent.whereis(name), do: GenAgent.stop(name) end)
+
+      assert {:ok, %{session_id: "forked"}} = GenAgent.ask(name, "first")
+      assert_receive {:turn_opts, first}
+      assert first[:resume] == "old-id"
+      assert first[:fork_session]
+
+      assert {:ok, %{session_id: "forked"}} = GenAgent.ask(name, "second")
+      assert_receive {:turn_opts, second}
+      assert second[:resume] == "forked"
+      refute Keyword.has_key?(second, :fork_session)
+    end
+  end
+
+  describe "close" do
+    # Answers a turn, then hangs in terminate/2, so a graceful close times out.
+    defmodule HangingSession do
+      use GenServer
+
+      def init(test) do
+        Process.flag(:trap_exit, true)
+        send(test, {:hanging_started, self()})
+        {:ok, test}
+      end
+
+      def handle_call({:send_async, _prompt, caller, _timeout}, _from, test) do
+        ref = make_ref()
+        result = %ClaudeWrapper.Result{result: "ok", session_id: "hanging-session"}
+        send(caller, {:claude, {:result, result}})
+        send(caller, {:duplex_turn, ref, {:ok, result}})
+        {:reply, {:ok, ref}, test}
+      end
+
+      def handle_call(_request, _from, test), do: {:reply, :ok, test}
+
+      def terminate(_reason, _test), do: Process.sleep(:infinity)
+    end
+
+    # DuplexSession.close/1 waits 10 s before it gives up.
+    @tag timeout: 60_000
+    test "kills a process that does not close in time", context do
+      test = self()
+      start_fn = fn _opts -> GenServer.start_link(HangingSession, test) end
+      name = start_agent(context, duplex_start_fn: start_fn)
+
+      assert {:ok, _reply} = GenAgent.ask(name, "hello")
+      assert_receive {:hanging_started, pid}
+
+      assert :ok = GenAgent.reset_session(name)
+      refute Process.alive?(pid)
     end
   end
 
@@ -376,6 +630,10 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
         {[mode: :duplex, duplex_start_fn: &stream/2],
          {:error, {:invalid_option, :duplex_start_fn, &stream/2}}},
         {[mode: :bogus], {:error, {:invalid_option, :mode, :bogus}}},
+        {[mode: :duplex, runner: __MODULE__], {:error, {:conflicting_options, [:mode, :runner]}}},
+        {[mode: :duplex, runner: ClaudeWrapper.Runner.Port], :ok},
+        {[mode: :duplex, runner: ClaudeWrapper.Runner.Forcola], :ok},
+        {[runner: __MODULE__], :ok},
         {[mode: :duplex, runner_options: [], timeout: 1_000, duplex_start_fn: start_fn], :ok},
         {[mode: :duplex, stream_fn: nil], {:error, {:invalid_option, :stream_fn, nil}}},
         {[mode: nil], :ok}
@@ -388,6 +646,29 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
           {:ok, session} -> Claude.terminate_session(session)
           error -> assert error == expected, inspect(opts)
         end
+      end
+    end
+
+    test "the runner selects the duplex adapter", context do
+      cases = [
+        {nil, nil},
+        {ClaudeWrapper.Runner.Port, nil},
+        {ClaudeWrapper.Runner.Forcola, ClaudeWrapper.DuplexSession.Adapter.Forcola}
+      ]
+
+      for {runner, adapter} <- cases do
+        test = self()
+
+        start_fn = fn opts ->
+          send(test, {:start_opts, opts})
+          {:error, :not_started}
+        end
+
+        name = start_agent(context, runner: runner, duplex_start_fn: start_fn)
+
+        assert {:error, %{kind: :duplex_start_failed}} = GenAgent.ask(name, "hello")
+        assert_receive {:start_opts, opts}
+        assert opts[:adapter] == adapter, inspect(runner)
       end
     end
 
