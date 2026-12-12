@@ -8,8 +8,8 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
 
   @compile {:no_warn_undefined, Error}
 
-  # todoList and error are accepted for compatibility with producers that
-  # send them as items. Current v2 schema has no corresponding item variants.
+  # The compatibility entries for task lists and errors cover producers
+  # that send them as items outside the current v2 schema.
   @item_types %{
     "agentMessage" => "agent_message",
     "commandExecution" => "command_execution",
@@ -111,31 +111,7 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
     pending_events =
       Enum.map(pending_text, &Event.new(:text, %{text: &1, message_boundary: true}))
 
-    data = %{session_id: result.thread_id, raw: result.turn}
-    data = if state.usage, do: Map.put(data, :usage_total, state.usage), else: data
-
-    data =
-      cond do
-        is_binary(state.model) ->
-          Map.merge(data, %{model: state.model, model_source: :reported})
-
-        model = session.exec_opts[:model] ->
-          Map.merge(data, %{model: model, model_source: :requested})
-
-        true ->
-          data
-      end
-
-    data =
-      if session.response_text == :final_message,
-        do:
-          Map.put(
-            data,
-            :text,
-            List.last(pending_text) || state.last_text || result.final_response || ""
-          ),
-        else: data
-
+    data = result_data(result, state, session, pending_text)
     usage = EventTranslator.usage_events(state.usage || %{}, session.usage_total)
     {items ++ pending_events ++ usage ++ [Event.new(:result, data)], state}
   end
@@ -153,6 +129,32 @@ defmodule GenAgent.Backends.Codex.DuplexEventTranslator do
     do: {[error_event({:duplex_closed, reason}, nil)], state}
 
   defp translate_event(_event, state, _session), do: {[], state}
+
+  defp result_data(result, state, session, pending_text) do
+    data = %{session_id: result.thread_id, raw: result.turn}
+    data = if state.usage, do: Map.put(data, :usage_total, state.usage), else: data
+
+    data =
+      cond do
+        is_binary(state.model) ->
+          Map.merge(data, %{model: state.model, model_source: :reported})
+
+        model = session.exec_opts[:model] ->
+          Map.merge(data, %{model: model, model_source: :requested})
+
+        true ->
+          data
+      end
+
+    if session.response_text == :final_message,
+      do:
+        Map.put(
+          data,
+          :text,
+          List.last(pending_text) || state.last_text || result.final_response || ""
+        ),
+      else: data
+  end
 
   defp complete_item(item, state) do
     id = item["id"]

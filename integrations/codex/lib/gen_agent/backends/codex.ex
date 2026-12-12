@@ -737,10 +737,7 @@ defmodule GenAgent.Backends.Codex do
   defp check_mode(opts) do
     case opts[:mode] do
       :duplex ->
-        Enum.find_value(opts, :ok, fn {key, value} ->
-          if key in @duplex_conflicts and not duplex_noop?(key, value),
-            do: {:error, {:conflicting_options, [:mode, key]}}
-        end)
+        Enum.find_value(opts, :ok, &duplex_option_error/1)
 
       mode when mode in [nil, :per_turn] ->
         if Keyword.has_key?(opts, :duplex_start_fn),
@@ -750,6 +747,11 @@ defmodule GenAgent.Backends.Codex do
       mode ->
         {:error, {:invalid_option, :mode, mode}}
     end
+  end
+
+  defp duplex_option_error({key, value}) do
+    if key in @duplex_conflicts and not duplex_noop?(key, value),
+      do: {:error, {:conflicting_options, [:mode, key]}}
   end
 
   defp duplex_noop?(:exec_fn, _value), do: false
