@@ -75,13 +75,6 @@ defmodule GenAgent.Backends.Claude.Duplex do
   end
 
   @doc false
-  def current(holder) do
-    GenServer.call(holder, :current, @call_timeout)
-  catch
-    :exit, _reason -> nil
-  end
-
-  @doc false
   def reset(holder) do
     GenServer.call(holder, :reset, @call_timeout)
   catch
@@ -143,8 +136,6 @@ defmodule GenAgent.Backends.Claude.Duplex do
     do: {:reply, :ok, close(state)}
 
   def handle_call({:retire, _pid}, _from, state), do: {:reply, :ok, state}
-
-  def handle_call(:current, _from, state), do: {:reply, state.pid, state}
 
   def handle_call(:reset, _from, state) do
     # close/1 has handled every frame the process sent; forget what they said.
