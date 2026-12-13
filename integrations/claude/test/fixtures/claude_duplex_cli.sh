@@ -15,6 +15,11 @@
 # reading the prompt, then behaves like "slow"; "die" exits mid-turn; anything
 # else replies "pid=<pid> turn=<n>".
 #
+# "permit:<n>" asks to use a tool n times (request ids perm-1..perm-n) and
+# ends the turn once all are answered; "permit-end" asks once and ends the turn
+# without waiting; "permit-cancel" asks once and then withdraws the request.
+# Answers are recorded in $GEN_AGENT_DUPLEX_DIR/answers.<pid>.
+#
 # Input with "shouldQuery":false (DuplexSession.inject/3) never starts a turn.
 # It is recorded in $GEN_AGENT_DUPLEX_DIR/injected.<pid>. During a pending
 # turn it joins that turn: the turn's result lists its uuid after the turn's
@@ -93,8 +98,24 @@ waiting() {
   printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"waiting"}}}'
 }
 
+ask_tool() {
+  printf '{"type":"control_request","request_id":"perm-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"secret-input-%s"}}}\n' \
+    "$1" "$1"
+}
+
+unanswered=0
+
 while IFS= read -r line; do
   case "$line" in
+    *'"type":"control_response"'*)
+      printf '%s\n' "$line" >> "$dir/answers.$$"
+      unanswered=$((unanswered - 1))
+
+      if [ -n "$pending" ] && [ "$unanswered" -eq 0 ]; then
+        result success false answered
+        pending=
+      fi
+      ;;
     *'"type":"control_request"'*)
       id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
@@ -135,6 +156,29 @@ while IFS= read -r line; do
       fi
 
       case "$line" in
+        *permit-end*)
+          init
+          ask_tool 1
+          result success false ended
+          ;;
+        *permit-cancel*)
+          init
+          ask_tool 1
+          printf '%s\n' '{"type":"control_cancel_request","request_id":"perm-1"}'
+          waiting
+          pending=yes
+          ;;
+        *permit:*)
+          init
+          count=$(printf '%s' "$line" | sed -n 's/.*permit:\([0-9]*\).*/\1/p')
+          unanswered=$count
+          pending=yes
+          i=0
+          while [ "$i" -lt "$count" ]; do
+            i=$((i + 1))
+            ask_tool "$i"
+          done
+          ;;
         *late-init*)
           sleep 0.3
           init

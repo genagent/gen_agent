@@ -110,7 +110,10 @@ defmodule GenAgent.Backends.ClaudeOptionsSchemaTest do
 
   test "start_session/1 accepts every listed atom value" do
     for {name, %{values: values}} <- Claude.options_schema(), value <- values || [] do
-      assert {:ok, _session} = Claude.start_session([{name, value}])
+      # :ask is only accepted in duplex mode.
+      opts = if value == :ask, do: [mode: :duplex], else: []
+      assert {:ok, session} = Claude.start_session([{name, value} | opts])
+      Claude.terminate_session(session)
     end
   end
 
