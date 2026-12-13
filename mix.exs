@@ -77,6 +77,7 @@ defmodule GenAgent.MixProject do
           GenAgent,
           GenAgent.Backend,
           GenAgent.Event,
+          GenAgent.Request,
           GenAgent.Response,
           GenAgent.Telemetry
         ]

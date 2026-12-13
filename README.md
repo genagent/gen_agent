@@ -420,6 +420,8 @@ For the tradeoffs between wrappers, GenAgent, and Oban workers, see
 | `interrupt_request/3` | Acknowledge cancellation only if the active request ref matches. |
 | `cancel_request/3` | Remove a queued tell by its exact request ref. |
 | `resume/1` | Unhalt an agent and drain its mailbox. |
+| `pending_requests/2` | List the backend's [pending questions](#pending-requests) for the host. |
+| `respond/4` | Answer one pending question. |
 | `reset_session/2` | Clear supported backend conversation context between turns while retaining agent state. |
 | `status/2` | Read the agent's state, queue counts and active turn metadata. |
 | `stop/1` | Terminate the agent. |
@@ -529,6 +531,110 @@ This is a core prerequisite for future Ensemble adoption. It does not by
 itself fix Ensemble #221 or the broader ownership work in #490. Consumers
 must require a published core release containing this API before using it;
 no published minimum version is established by this checkout.
+
+## Pending requests
+
+Some backends pause a turn to ask the host a question, such as whether a tool
+may run. A backend that exports both optional callbacks, `pending_requests/1`
+and `respond/3`, lets the host list those questions and answer each one once.
+This is the core contract; a backend has to implement it, so check with
+`GenAgent.Backend.supports?(backend, :requests)`.
+
+This fake backend asks before it "runs" a tool, and finishes the turn when the
+host answers:
+
+```elixir
+defmodule AskingBackend do
+  @behaviour GenAgent.Backend
+
+  @impl true
+  def start_session(_opts), do: Agent.start_link(fn -> %{} end)
+
+  @impl true
+  def prompt(store, command) do
+    request = %GenAgent.Request{
+      id: Integer.to_string(System.unique_integer([:positive])),
+      kind: :tool_permission,
+      tool: "shell",
+      input: %{"command" => command},
+      requested_at: DateTime.utc_now()
+    }
+
+    # The turn task is the one waiting, so record it with the request.
+    turn = self()
+    Agent.update(store, &Map.put(&1, request.id, {request, turn}))
+
+    receive do
+      {:decision, decision} ->
+        event = GenAgent.Event.new(:result, %{text: inspect(decision)})
+        {:ok, [event], store}
+    end
+  end
+
+  @impl true
+  def pending_requests(store) do
+    pending =
+      for {_id, {request, turn}} <- Agent.get(store, & &1), Process.alive?(turn) do
+        request
+      end
+
+    {:ok, pending}
+  end
+
+  @impl true
+  def respond(store, id, decision) do
+    # Popping the entry is what makes the answer happen at most once.
+    case Agent.get_and_update(store, &Map.pop(&1, id)) do
+      {_request, turn} ->
+        if Process.alive?(turn) do
+          send(turn, {:decision, decision})
+          :ok
+        else
+          {:error, :unknown_request}
+        end
+
+      nil ->
+        {:error, :unknown_request}
+    end
+  end
+
+  @impl true
+  def terminate_session(store), do: Agent.stop(store)
+end
+
+defmodule AskingAgent do
+  use GenAgent
+
+  @impl true
+  def init_agent(_opts), do: {:ok, [], nil}
+
+  @impl true
+  def handle_response(_ref, _response, state), do: {:noreply, state}
+end
+
+{:ok, _} = GenAgent.start_agent(AskingAgent, name: "asking", backend: AskingBackend)
+{:ok, ref} = GenAgent.tell("asking", "rm -r build")
+
+# A moment later, while the turn is still running:
+{:ok, [request]} = GenAgent.pending_requests("asking")
+:ok = GenAgent.respond("asking", request.id, {:deny, "keep the build"})
+{:error, :unknown_request} = GenAgent.respond("asking", request.id, :allow)
+```
+
+A decision is `:allow`, `{:allow, input}` to run with a different input, or
+`{:deny, reason}`. Core has **no authorization policy**: any process that can
+call `respond/4` can allow a tool, so deciding who may answer is up to the
+host. A request's `input` and `raw` fields can hold sensitive content.
+
+A reply can lose a race. If the turn completed or was interrupted, the session
+was reset, or a replacement agent took the name, the adapter returns
+`{:error, :unknown_request}` and the reply has no effect. Core never retries a
+reply. After `{:error, {:respond_failed, :timeout}}`, an agent stop or a call
+timeout, the outcome is unknown.
+
+Both calls work during a turn and run in the same bounded worker as
+`deliver/3`, with a two-second limit per callback and a queue of 16, so a slow
+callback never blocks the agent.
 
 ## Pending input bounds
 
@@ -722,6 +828,8 @@ GenAgent emits telemetry events for observability:
 [:gen_agent, :mailbox, :queued]  # %{agent, depth}
 [:gen_agent, :input, :rejected]  # %{agent, reason: {:overloaded, info}}
 [:gen_agent, :halted]            # %{agent}
+[:gen_agent, :request, :responded]       # content-free, %{agent, backend, decision}
+[:gen_agent, :request, :respond_failed]  # content-free, adds reason_kind
 [:gen_agent, :terminated]        # %{agent, reason}; callback-driven exits only
 ```
 

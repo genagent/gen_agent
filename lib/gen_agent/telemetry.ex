@@ -60,6 +60,22 @@ defmodule GenAgent.Telemetry do
   `terminate/3` emits one failure per active or queued delivery. Queued calls dropped when
   their caller dies have no reply or delivery event.
 
+  ## Content-free request replies
+
+  Each `GenAgent.respond/4` call the agent answers emits
+  `[:gen_agent, :request, :responded]` on success or
+  `[:gen_agent, :request, :respond_failed]` on error, with the measurement
+  `system_time` (native unit). Metadata includes `agent`, `backend` and
+  `decision` (`:allow` or `:deny`); failures add `reason_kind`, one of
+  `:unknown_request`, `:unsupported`, `:halted`, `:requests_busy`,
+  `:agent_terminated`, `:timeout`, `:exit`, `:crash`, `:invalid_return`,
+  `:task_supervisor_full`, `:task_supervisor_unavailable` or
+  `:backend_error` (any other error the backend returned). The tool, input,
+  reason text, request id and raw error are excluded. Calls rejected before
+  reaching the agent (invalid id or decision, unknown agent) and queued calls
+  dropped when their caller dies emit nothing, and neither does
+  `GenAgent.pending_requests/2`.
+
   ## Local agent events
 
   These events are for trusted, in-process observers:

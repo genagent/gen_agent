@@ -75,6 +75,24 @@ when shutdown interrupts an active delivery. A caller that catches its
 own timeout and stays alive also keeps its place in the queue. Avoid
 automatic retries because the adapter may still deliver the input.
 
+### Pending requests
+
+A backend that pauses a turn to ask the host a question, such as a tool
+permission request, implements both `c:GenAgent.Backend.pending_requests/1`
+and `c:GenAgent.Backend.respond/3`. `GenAgent.Backend.supports?(backend,
+:requests)` is true only when both are exported.
+
+- Keep pending requests somewhere the session handle can reach, such as the
+  process that talks to the provider. Core passes the session from the start
+  of the turn.
+- Check and remove a request in one step, so that it is answered once.
+- Return `{:error, :unknown_request}`, with no effect, once a request is
+  answered or expired, its turn completed or was interrupted, or the session
+  was reset. A new session must not accept ids from an old one.
+- Return without waiting for the turn. The two-second limit applies, and
+  these calls share the delivery worker and its queue: a host's reply can
+  wait behind a delivery.
+
 ### The event stream
 
 The enumerable returned from `prompt/2` yields `GenAgent.Event` values
