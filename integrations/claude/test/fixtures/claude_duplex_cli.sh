@@ -14,6 +14,13 @@
 # acknowledged but never ends it; "late-init" writes its init 0.3 s after
 # reading the prompt, then behaves like "slow"; "die" exits mid-turn; anything
 # else replies "pid=<pid> turn=<n>".
+#
+# Input with "shouldQuery":false (DuplexSession.inject/3) never starts a turn.
+# It is recorded in $GEN_AGENT_DUPLEX_DIR/injected.<pid>. During a pending
+# turn it joins silently; when idle it is acknowledged as Claude Code does,
+# with an init and a zero-turn result naming its uuid.
+#
+# With $GEN_AGENT_DUPLEX_VERSION set, init reports it as claude_code_version.
 set -u
 
 dir=${GEN_AGENT_DUPLEX_DIR:?}
@@ -42,8 +49,15 @@ result() {
     "$1" "$2" "$3" "$session"
 }
 
+version=${GEN_AGENT_DUPLEX_VERSION:-}
+
 init() {
-  printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model"}\n' "$session"
+  if [ -n "$version" ]; then
+    printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model","claude_code_version":"%s"}\n' \
+      "$session" "$version"
+  else
+    printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model"}\n' "$session"
+  fi
 }
 
 waiting() {
@@ -60,6 +74,16 @@ while IFS= read -r line; do
         sleep 0.5
         result error_during_execution true interrupted
         pending=
+      fi
+      ;;
+    *'"shouldQuery":false'*)
+      printf '%s\n' "$line" >> "$dir/injected.$$"
+
+      if [ -z "$pending" ]; then
+        uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+        init
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"","num_turns":0,"session_id":"%s","user_message_uuid":"%s"}\n' \
+          "$session" "$uuid"
       fi
       ;;
     *'"type":"user"'*)

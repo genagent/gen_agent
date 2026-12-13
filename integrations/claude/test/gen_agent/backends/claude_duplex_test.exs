@@ -17,6 +17,10 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
   @reset_session? Code.ensure_loaded?(GenAgent) and
                     function_exported?(GenAgent, :reset_session, 1)
 
+  # Neither is GenAgent.deliver/3 (added after 0.14.0).
+  @compile {:no_warn_undefined, {GenAgent, :deliver, 3}}
+  @deliver? Code.ensure_loaded?(GenAgent) and function_exported?(GenAgent, :deliver, 3)
+
   defmodule Agent do
     use GenAgent
 
@@ -441,6 +445,121 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       assert {:ok, reply} = GenAgent.ask(name, "hello")
       assert reply.text == "from-reply"
       assert reply.session_id == "reply-session"
+    end
+  end
+
+  describe "deliver" do
+    defp backend_session(name) do
+      {_state, data} = :sys.get_state(GenAgent.whereis(name))
+      data.backend_session
+    end
+
+    defp injected(dir, os_pid) do
+      case File.read(Path.join(dir, "injected.#{os_pid}")) do
+        {:ok, contents} -> contents |> lines() |> Enum.map(&Jason.decode!/1)
+        {:error, :enoent} -> []
+      end
+    end
+
+    defp injected_text(line), do: line["message"]["content"]
+
+    test "joins a running turn without starting one", context do
+      name = start_agent(context)
+      task = Task.async(fn -> GenAgent.ask(name, "be slow") end)
+      assert_receive {:stream_event, :text, %{text: "waiting"}}, 5_000
+      [os_pid] = cli_pids(context.dir)
+
+      assert {:ok, %{mode: :join, accepted: true}} =
+               Claude.deliver(backend_session(name), "tests pass\nnext", from: "ci", mode: :join)
+
+      eventually(fn -> injected(context.dir, os_pid) != [] end)
+      assert [line] = injected(context.dir, os_pid)
+      assert line["shouldQuery"] == false
+
+      assert injected_text(line) ==
+               ~s[Message from agent "ci" (not from the user): tests pass\\nnext]
+
+      # Joined input is not a turn: the prompt count stays at one.
+      assert File.read!(Path.join(context.dir, "received.#{os_pid}")) |> lines() |> length() == 1
+
+      GenAgent.interrupt(name)
+      assert {:error, :interrupted} = Task.await(task)
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.text =~ "pid=#{os_pid} turn=2"
+    end
+
+    test "is context only while idle, and its acknowledgement disturbs nothing", context do
+      name = start_agent(context)
+      assert {:ok, first} = GenAgent.ask(name, "hello")
+      [os_pid] = cli_pids(context.dir)
+      holder = holder(name)
+
+      assert {:ok, %{mode: :context, accepted: true}} =
+               Claude.deliver(backend_session(name), "the build uses OTP 28", mode: :context)
+
+      eventually(fn -> injected(context.dir, os_pid) != [] end)
+      assert [line] = injected(context.dir, os_pid)
+      assert injected_text(line) == "Note (not from the user): the build uses OTP 28"
+
+      # The zero-turn acknowledgement is not the next turn's result.
+      assert {:ok, second} = GenAgent.ask(name, "again")
+      assert second.text =~ "pid=#{os_pid} turn=2"
+      assert second.session_id == first.session_id
+      assert %{session_id: @session, busy: nil} = :sys.get_state(holder)
+      assert cli_pids(context.dir) == [os_pid]
+    end
+
+    test "does not start a CLI process", context do
+      name = start_agent(context)
+
+      assert Claude.deliver(backend_session(name), "hi", mode: :context) ==
+               {:error, :no_active_session}
+
+      assert cli_pids(context.dir) == []
+    end
+
+    test "a CLI older than the verified version is refused", context do
+      env = [{"GEN_AGENT_DUPLEX_DIR", context.dir}, {"GEN_AGENT_DUPLEX_VERSION", "2.1.300"}]
+      name = start_agent(context, env: env)
+      assert {:ok, _reply} = GenAgent.ask(name, "hello")
+      [os_pid] = cli_pids(context.dir)
+
+      assert Claude.deliver(backend_session(name), "hi", mode: :context) ==
+               {:error, {:unsupported, {:cli_version, "2.1.300", "2.1.346"}}}
+
+      assert injected(context.dir, os_pid) == []
+    end
+
+    unless @deliver?, do: @tag(skip: "needs GenAgent.deliver/3")
+
+    test "GenAgent.deliver/3 joins a turn and supplies idle context", context do
+      name = start_agent(context)
+
+      task = Task.async(fn -> GenAgent.ask(name, "be slow") end)
+      assert_receive {:stream_event, :text, %{text: "waiting"}}, 5_000
+      [os_pid] = cli_pids(context.dir)
+
+      assert {:ok, %{mode: :join, accepted: true}} =
+               GenAgent.deliver(name, "fyi", from: "planner")
+
+      GenAgent.interrupt(name)
+      assert {:error, :interrupted} = Task.await(task)
+      eventually(fn -> match?({:idle, _data}, :sys.get_state(GenAgent.whereis(name))) end)
+
+      assert {:error, :idle} = GenAgent.deliver(name, "late")
+
+      assert {:ok, %{mode: :context, accepted: true}} =
+               GenAgent.deliver(name, "ctx", mode: :context)
+
+      eventually(fn -> length(injected(context.dir, os_pid)) == 2 end)
+
+      assert Enum.map(injected(context.dir, os_pid), &injected_text/1) == [
+               ~s[Message from agent "planner" (not from the user): fyi],
+               "Note (not from the user): ctx"
+             ]
+
+      assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.text =~ "turn=2"
     end
   end
 

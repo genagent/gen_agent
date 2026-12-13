@@ -131,6 +131,8 @@ defmodule GenAgent.Backends.Claude do
       (`config :claude_wrapper, :duplex_adapter`, else its Port adapter). Any
       other runner is rejected with
       `{:error, {:conflicting_options, [:mode, :runner]}}`.
+    * Delivered input: `GenAgent.deliver/3` works only in this mode. See
+      "Delivering input".
     * Permissions: tool permission requests are denied, so give the agent a
       `:permission_mode` or `:allowed_tools` for the tools it needs, as in
       `:per_turn` mode.
@@ -146,6 +148,56 @@ defmodule GenAgent.Backends.Claude do
   identify every frame: one without a message id that the session processes
   after the next turn has become active is tagged with that turn, and is
   then part of it.
+
+  ## Delivering input
+
+  `deliver/3` (reached through `GenAgent.deliver/3`) supplies text to the
+  running CLI process without starting a turn, using
+  `ClaudeWrapper.DuplexSession.inject/3`. It needs `mode: :duplex`; in
+  `:per_turn` mode it returns `{:error, :unsupported}`. Observed with
+  Claude Code 2.1.346:
+
+    * During a turn the text joins it, if the turn reads it. A turn that
+      makes no further tool call does not see the text, which then becomes
+      context for the next turn. The receipt therefore has no
+      `:joined_running_turn`: whether the running turn saw the text is not
+      known.
+    * Joined text works as information, not as an instruction. To change
+      what the agent does, queue a prompt with `GenAgent.tell/3`, or
+      interrupt and prompt again.
+    * When idle the text is context for the next turn only. The CLI
+      acknowledges it with a zero-turn result that is not reported as a turn.
+    * The CLI has no field for where input came from, so the source is in
+      the text. With `from: name` the CLI receives
+      `Message from agent "name" (not from the user): text`; without it,
+      `Note (not from the user): text`. Backslashes in the text are doubled
+      and line breaks (CR, LF, CRLF, VT, FF, NEL, LS, PS) become a literal
+      `\\n`, so one delivery is one line and cannot imitate another message.
+
+  The receipt is `%{mode: mode, accepted: true, bytes: bytes}`: the session
+  wrote the line (`bytes` long) to the CLI. Errors:
+
+    * `{:error, :unsupported}` -- not a duplex session.
+    * `{:error, :no_active_session}` -- no live CLI process (none has been
+      started yet, or it exited). Delivery never starts one.
+    * `{:error, {:unsupported, {:cli_version, version, minimum}}}` -- the
+      CLI reported a version older than the lowest verified for this input
+      (2.1.346). Unknown versions are allowed.
+    * `{:error, {:text_too_large, bytes, 8192}}` -- text over 8 KiB, before
+      escaping. `{:error, :invalid_text}` for empty text and
+      `{:error, :invalid_mode}` for a mode other than `:join` or `:context`.
+    * `{:error, {:invalid_from, reason}}` -- a label that is not a string
+      (`:not_a_string`), empty (`:empty`), over 64 bytes (`:too_long`), or
+      has invalid UTF-8, control or format characters, line separators or
+      quotes (`:invalid_characters`).
+    * `{:error, :timeout}` -- the holder or the session did not answer
+      within 1.5 s, inside core's 2 s limit. The outcome is unknown: the
+      session can still write a line it has received.
+    * `{:error, {:inject_failed, kind}}` -- another wrapper error.
+
+  Delivery never waits for the running turn. The acknowledgement and any
+  replay of the input do not change the turn's events, the recorded session
+  id, or how an unsettled interrupt is detected.
   """
 
   @behaviour GenAgent.Backend
@@ -386,6 +438,150 @@ defmodule GenAgent.Backends.Claude do
   @impl GenAgent.Backend
   def terminate_session(%__MODULE__{mode: :duplex, duplex: holder}), do: Duplex.stop(holder)
   def terminate_session(%__MODULE__{}), do: :ok
+
+  # ---------------------------------------------------------------------------
+  # Delivering input
+  # ---------------------------------------------------------------------------
+
+  # Core kills the delivery worker after 2 s; answer well before that.
+  @deliver_timeout_ms 1_500
+  # The holder can be busy closing or starting a process; do not wait it out.
+  @holder_timeout_ms 500
+  @max_deliver_bytes 8 * 1024
+  @max_from_bytes 64
+
+  # Older supported core versions do not declare this optional callback.
+  if {:deliver, 3} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  @doc """
+  Deliver `text` to the running Claude CLI process without starting a turn.
+
+  See "Delivering input" in the module documentation. Returns
+  `{:ok, %{mode: mode, accepted: true, bytes: bytes}}`, where `bytes` is the
+  size of the line written, or `{:error, reason}`.
+  """
+  @spec deliver(t(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def deliver(%__MODULE__{} = session, text, opts) when is_binary(text) and is_list(opts) do
+    mode = Keyword.get(opts, :mode, :join)
+
+    with :ok <- check_deliver_session(session),
+         :ok <- check_deliver_mode(mode),
+         {:ok, line} <- frame_delivery(text, Keyword.get(opts, :from)) do
+      deadline = System.monotonic_time(:millisecond) + @deliver_timeout_ms
+
+      with {:ok, pid} <- Duplex.current(session.duplex, @holder_timeout_ms),
+           :ok <- inject(pid, line, remaining(deadline)) do
+        {:ok, %{mode: mode, accepted: true, bytes: byte_size(line)}}
+      end
+    end
+  end
+
+  defp check_deliver_session(%__MODULE__{mode: :duplex}), do: :ok
+  defp check_deliver_session(%__MODULE__{}), do: {:error, :unsupported}
+
+  defp check_deliver_mode(mode) when mode in [:join, :context], do: :ok
+  defp check_deliver_mode(_mode), do: {:error, :invalid_mode}
+
+  # One delivery is one line, labelled as not coming from the user, so it can
+  # neither pass as the user's words nor imitate a second message.
+  defp frame_delivery("", _from), do: {:error, :invalid_text}
+
+  defp frame_delivery(text, _from) when byte_size(text) > @max_deliver_bytes do
+    {:error, {:text_too_large, byte_size(text), @max_deliver_bytes}}
+  end
+
+  defp frame_delivery(text, nil), do: {:ok, "Note (not from the user): " <> one_line(text)}
+
+  defp frame_delivery(text, from) when is_binary(from) do
+    with :ok <- check_from(from) do
+      {:ok, "Message from agent \"" <> from <> "\" (not from the user): " <> one_line(text)}
+    end
+  end
+
+  defp frame_delivery(_text, _from), do: {:error, {:invalid_from, :not_a_string}}
+
+  # Rejects control and format characters (including bidi overrides), line
+  # and paragraph separators, and quotes.
+  defp check_from(from) do
+    cond do
+      from == "" ->
+        {:error, {:invalid_from, :empty}}
+
+      byte_size(from) > @max_from_bytes ->
+        {:error, {:invalid_from, :too_long}}
+
+      not String.valid?(from) or Regex.match?(~r/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}"'`]/u, from) ->
+        {:error, {:invalid_from, :invalid_characters}}
+
+      true ->
+        :ok
+    end
+  end
+
+  # CRLF first, so it becomes one escaped break. NEL, LS and PS are built from
+  # their code points.
+  @line_breaks ["\r\n", "\n", "\r", "\v", "\f"] ++
+                 Enum.map([0x85, 0x2028, 0x2029], &<<&1::utf8>>)
+
+  # Backslashes are doubled first, so an escaped break cannot be confused
+  # with a literal "\n" in the text.
+  defp one_line(text) do
+    text
+    |> String.replace("\\", "\\\\")
+    |> String.replace(@line_breaks, "\\n")
+  end
+
+  defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
+  # DuplexSession.inject/3 waits up to 5 s for the session, longer than core
+  # allows, so it runs in a separate process bounded by `timeout`. The session
+  # only writes the line; it never waits for the running turn. A timed-out
+  # call can still be written by the session (the outcome is unknown).
+  defp inject(pid, line, timeout) do
+    caller = self()
+    tag = make_ref()
+
+    {worker, mref} =
+      spawn_monitor(fn ->
+        result =
+          try do
+            DuplexSession.inject(pid, line)
+          catch
+            :exit, _reason -> {:error, :closed}
+          end
+
+        send(caller, {tag, result})
+      end)
+
+    receive do
+      {^tag, result} ->
+        Process.demonitor(mref, [:flush])
+        inject_result(result)
+
+      # The result is sent before the worker exits, so this is a crash.
+      {:DOWN, ^mref, :process, ^worker, _reason} ->
+        {:error, {:inject_failed, :crashed}}
+    after
+      timeout ->
+        Process.exit(worker, :kill)
+        Process.demonitor(mref, [:flush])
+        {:error, :timeout}
+    end
+  end
+
+  defp inject_result(:ok), do: :ok
+  defp inject_result({:error, :closed}), do: {:error, :no_active_session}
+
+  defp inject_result({:error, {:unsupported_cli_version, version, min}}),
+    do: {:error, {:unsupported, {:cli_version, version, min}}}
+
+  defp inject_result({:error, %ClaudeWrapper.Error{kind: kind}})
+       when kind in [:duplex_closed, :terminated],
+       do: {:error, :no_active_session}
+
+  defp inject_result({:error, %ClaudeWrapper.Error{kind: kind}}),
+    do: {:error, {:inject_failed, kind}}
 
   # ---------------------------------------------------------------------------
   # Options schema
