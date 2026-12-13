@@ -44,6 +44,11 @@ defmodule GenAgent.Backends.Claude do
     * `:stream_fn` -- a 2-arity function `(prompt, opts) -> Enumerable.t()`
       that replaces the default `&ClaudeWrapper.stream/2`. Intended for
       tests; production code should leave this alone.
+    * `:permission_requests` -- in `:duplex` mode, `:deny` (the default)
+      denies every tool permission request; `:ask` holds it for the host to
+      answer. See "Permission requests".
+    * `:permission_request_timeout_ms` -- with `:ask`, how long a request
+      waits for an answer before it is denied (positive; default 120000).
     * `:duplex_start_fn` -- in `:duplex` mode, a 1-arity function that
       replaces `ClaudeWrapper.DuplexSession.start_link/1`. It receives the
       keyword list that function would get and returns `{:ok, pid}` or
@@ -135,7 +140,7 @@ defmodule GenAgent.Backends.Claude do
       "Delivering input".
     * Permissions: tool permission requests are denied, so give the agent a
       `:permission_mode` or `:allowed_tools` for the tools it needs, as in
-      `:per_turn` mode.
+      `:per_turn` mode, or answer them with `permission_requests: :ask`.
 
     * Turn attribution: a turn reads only the frames `ClaudeWrapper.DuplexSession`
       tags with that turn (`subscribe(pid, tag_turns: true)`), so frames of
@@ -202,6 +207,44 @@ defmodule GenAgent.Backends.Claude do
   Delivery never waits for the running turn. The acknowledgement and any
   replay of the input do not change the turn's events, the recorded session
   id, or how an unsettled interrupt is detected.
+
+  ## Permission requests
+
+  With `mode: :duplex, permission_requests: :ask`, a tool permission request
+  from the CLI is held instead of denied. `GenAgent.pending_requests/2` lists
+  the held requests, oldest first, as `GenAgent.Request` structs
+  (`kind: :tool_permission`, with the tool name and input), and
+  `GenAgent.respond/4` answers one:
+
+    * `:allow` -- runs the tool with the requested input.
+    * `{:allow, input}` -- runs it with `input` instead.
+    * `{:deny, reason}` -- blocks it; the model sees `reason` (at most 1 KiB).
+
+  Only requests the CLI sends are held: a tool already allowed or denied by
+  `:permission_mode`, `:allowed_tools` or settings does not ask.
+
+  An unanswered request holds the turn until it is answered or
+  `:permission_request_timeout_ms` passes, when it is denied. The turn
+  watchdog and `:timeout` keep running meanwhile, so set them longer than the
+  time you allow for an answer. At most 16 requests are held; further ones
+  are denied at once.
+
+  Held requests are dropped when the turn ends or is interrupted, the session
+  is reset, or the CLI process exits; those of an interrupted or timed-out
+  turn are also denied. A request is answered at most once. Errors:
+
+    * `{:error, :unknown_request}` -- not pending: answered, expired, dropped
+      or never issued.
+    * `{:error, :unsupported}` -- not a duplex session with `:ask`.
+    * `{:error, :no_active_session}` -- no live CLI process.
+    * `{:error, :invalid_decision}` -- not one of the decisions above, a
+      reason over 1 KiB or not valid UTF-8, or an input that cannot be encoded
+      as JSON. The request stays pending.
+    * `{:error, :timeout}` -- the holder or the session did not answer within
+      1.5 s. The outcome is unknown.
+
+  Tool input can hold sensitive content. The backend does not log it or deny
+  reasons.
   """
 
   @behaviour GenAgent.Backend
@@ -212,6 +255,10 @@ defmodule GenAgent.Backends.Claude do
   alias GenAgent.Backend.Error
   alias GenAgent.Backends.Claude.{Duplex, EventTranslator}
   @compile {:no_warn_undefined, Error}
+  # Older supported core versions have no pending requests.
+  @compile {:no_warn_undefined, GenAgent.Request}
+
+  @default_request_timeout_ms 120_000
 
   defstruct [
     :opts,
@@ -219,7 +266,8 @@ defmodule GenAgent.Backends.Claude do
     session_id: nil,
     usage_baseline: nil,
     mode: :per_turn,
-    duplex: nil
+    duplex: nil,
+    permission_requests: :deny
   ]
 
   @type t :: %__MODULE__{
@@ -228,7 +276,8 @@ defmodule GenAgent.Backends.Claude do
           session_id: String.t() | nil,
           usage_baseline: map() | nil,
           mode: :per_turn | :duplex,
-          duplex: pid() | nil
+          duplex: pid() | nil,
+          permission_requests: :deny | :ask
         }
 
   @impl GenAgent.Backend
@@ -238,18 +287,24 @@ defmodule GenAgent.Backends.Claude do
       {mode, opts} = Keyword.pop(opts, :mode)
       {start_fn, opts} = Keyword.pop(opts, :duplex_start_fn, &DuplexSession.start_link/1)
 
+      {requests, opts} = Keyword.pop(opts, :permission_requests)
+      {request_timeout, opts} = Keyword.pop(opts, :permission_request_timeout_ms)
+
       session = %__MODULE__{
         opts: opts |> drop_nils() |> normalize_system_prompt() |> normalize_opts(),
-        stream_fn: stream_fn
+        stream_fn: stream_fn,
+        permission_requests: requests || :deny
       }
 
-      if mode == :duplex, do: start_duplex(session, start_fn), else: {:ok, session}
+      if mode == :duplex,
+        do: start_duplex(session, start_fn, request_timeout || @default_request_timeout_ms),
+        else: {:ok, session}
     end
   end
 
   # The holder is started in the calling (agent) process and monitors it.
-  defp start_duplex(session, start_fn) do
-    with {:ok, holder} <- Duplex.start(self(), start_fn) do
+  defp start_duplex(session, start_fn, request_timeout) do
+    with {:ok, holder} <- Duplex.start(self(), start_fn, request_timeout) do
       {:ok, %{session | mode: :duplex, duplex: holder}}
     end
   end
@@ -289,7 +344,11 @@ defmodule GenAgent.Backends.Claude do
           Keyword.has_key?(opts, key) and opts[key] != []
         end) || if(opts[:runner] not in [nil | @duplex_runners], do: :runner)
       else
-        if Keyword.has_key?(opts, :duplex_start_fn), do: :duplex_start_fn
+        cond do
+          Keyword.has_key?(opts, :duplex_start_fn) -> :duplex_start_fn
+          opts[:permission_requests] == :ask -> :permission_requests
+          true -> nil
+        end
       end
 
     if conflict, do: {:error, {:conflicting_options, [:mode, conflict]}}, else: :ok
@@ -316,11 +375,16 @@ defmodule GenAgent.Backends.Claude do
     # used only if the holder has no live process.
     opts = session.opts
 
+    permission =
+      if session.permission_requests == :ask,
+        do: [on_permission: Duplex.permission_handler(session.duplex)],
+        else: []
+
     build = fn resume_id, recorded? ->
       # A recorded id is a conversation already chosen (forked) by an earlier
       # process, so the first turn's selectors are spent.
       opts = if recorded?, do: Keyword.drop(opts, @spent_selectors), else: opts
-      duplex_start_opts(opts, resume_id)
+      duplex_start_opts(opts, resume_id) ++ permission
     end
 
     case Duplex.checkout(session.duplex, session.session_id, build) do
@@ -602,6 +666,70 @@ defmodule GenAgent.Backends.Claude do
     do: {:error, {:inject_failed, kind}}
 
   # ---------------------------------------------------------------------------
+  # Pending requests
+  # ---------------------------------------------------------------------------
+
+  # Under core's 2 s limit.
+  @request_call_timeout_ms 1_500
+  @max_reason_bytes 1024
+
+  # Older supported core versions do not declare these optional callbacks.
+  if {:pending_requests, 1} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  @doc """
+  List the tool permission requests waiting for an answer, oldest first.
+
+  See "Permission requests" in the module documentation.
+  """
+  @spec pending_requests(t()) :: {:ok, [GenAgent.Request.t()]} | {:error, term()}
+  def pending_requests(%__MODULE__{} = session) do
+    with :ok <- check_request_session(session),
+         {:ok, requests} <- Duplex.pending_requests(session.duplex, @request_call_timeout_ms) do
+      {:ok, Enum.map(requests, &to_request/1)}
+    end
+  end
+
+  if {:respond, 3} in GenAgent.Backend.behaviour_info(:callbacks),
+    do: @impl(GenAgent.Backend)
+
+  @doc """
+  Answer one pending tool permission request.
+
+  See "Permission requests" in the module documentation.
+  """
+  @spec respond(t(), binary(), :allow | {:allow, map()} | {:deny, binary()}) ::
+          :ok | {:error, term()}
+  def respond(%__MODULE__{} = session, request_id, decision) when is_binary(request_id) do
+    with :ok <- check_request_session(session),
+         :ok <- check_decision(decision) do
+      Duplex.respond(session.duplex, request_id, decision, @request_call_timeout_ms)
+    end
+  end
+
+  defp check_request_session(%__MODULE__{mode: :duplex, permission_requests: :ask}), do: :ok
+  defp check_request_session(%__MODULE__{}), do: {:error, :unsupported}
+
+  # The wrapper JSON-encodes the answer and crashes the session if it cannot.
+  defp check_decision(:allow), do: :ok
+
+  defp check_decision({:allow, input}) when is_map(input) do
+    if match?({:ok, _json}, Jason.encode(input)), do: :ok, else: {:error, :invalid_decision}
+  end
+
+  defp check_decision({:deny, reason})
+       when is_binary(reason) and byte_size(reason) <= @max_reason_bytes do
+    if String.valid?(reason), do: :ok, else: {:error, :invalid_decision}
+  end
+
+  defp check_decision(_decision), do: {:error, :invalid_decision}
+
+  # Built at run time: older supported core versions have no such struct.
+  defp to_request(fields) do
+    struct!(GenAgent.Request, Map.merge(fields, %{kind: :tool_permission, raw: %{}}))
+  end
+
+  # ---------------------------------------------------------------------------
   # Options schema
   # ---------------------------------------------------------------------------
 
@@ -622,7 +750,8 @@ defmodule GenAgent.Backends.Claude do
     prompt_input: [:stdin, :argv],
     permission_prompts: [:host, :none],
     system_prompt_snapshot: [:on, :off],
-    mode: [:per_turn, :duplex]
+    mode: [:per_turn, :duplex],
+    permission_requests: [:deny, :ask]
   ]
   @enum_keys Keyword.keys(@enum_opts)
 
@@ -631,7 +760,8 @@ defmodule GenAgent.Backends.Claude do
     :idle_timeout_ms,
     :max_line_bytes,
     :max_turns,
-    :max_thinking_tokens
+    :max_thinking_tokens,
+    :permission_request_timeout_ms
   ]
 
   # Tool results (large file or image reads) arrive as one stdout line, so the
@@ -670,6 +800,8 @@ defmodule GenAgent.Backends.Claude do
     :system_prompt_file,
     :append_system_prompt_file,
     :permission_mode,
+    :permission_requests,
+    :permission_request_timeout_ms,
     :permission_prompt_tool,
     :dangerously_skip_permissions,
     :tools,
@@ -782,7 +914,9 @@ defmodule GenAgent.Backends.Claude do
     no_session_persistence: "Cannot be enabled: the backend resumes sessions.",
     mode: "One CLI process per turn (:per_turn) or one kept open across turns (:duplex).",
     stream_fn: "2-arity function replacing ClaudeWrapper.stream/2, for tests.",
-    duplex_start_fn: "1-arity function replacing DuplexSession.start_link/1, for tests."
+    duplex_start_fn: "1-arity function replacing DuplexSession.start_link/1, for tests.",
+    permission_requests: "In duplex mode, deny tool permission requests or ask the host.",
+    permission_request_timeout_ms: "How long an asked request waits before it is denied."
   ]
 
   # Older supported core versions do not declare this optional callback.
@@ -1244,7 +1378,8 @@ defmodule GenAgent.Backends.Claude do
 
     case result do
       {:ok, ref} ->
-        {:turn, pid, mref, ref}
+        Duplex.turn_started(holder)
+        {:turn, holder, pid, mref, ref}
 
       {:error, :turn_in_flight} ->
         # The interrupted turn never settled, so this process would refuse
@@ -1293,11 +1428,11 @@ defmodule GenAgent.Backends.Claude do
   # interrupted turn settling) or nil (outside any turn, such as a turn the CLI
   # started on its own) are discarded as they arrive, so the mailbox holds only
   # frames not yet read. The process is subscribed only until close_turn/1.
-  defp next_turn_events({:turn, pid, mref, ref} = state) do
+  defp next_turn_events({:turn, holder, pid, mref, ref} = state) do
     receive do
       # The turn's {:duplex_turn, ref, _} reply follows; close_turn/1 drops it.
       {:claude, ^ref, {:result, %Result{} = result}} ->
-        {[result_stream_event(result)], {:done, pid, mref, ref}}
+        {[result_stream_event(result)], {:done, holder, pid, mref, ref}}
 
       {:claude, ^ref, frame} ->
         {frame_stream_events(frame), state}
@@ -1306,15 +1441,15 @@ defmodule GenAgent.Backends.Claude do
         {[], state}
 
       {:duplex_turn, ^ref, {:error, error}} ->
-        {[duplex_error_event(turn_error(error))], {:done, pid, mref}}
+        {[duplex_error_event(turn_error(error))], {:failed_turn, holder, pid, mref}}
 
       # The session broadcasts the turn's result before this reply, so this
       # completes the turn only if that frame was not tagged with its ref.
       {:duplex_turn, ^ref, {:ok, %Result{} = result}} ->
-        {[result_stream_event(result)], {:done, pid, mref}}
+        {[result_stream_event(result)], {:done, holder, pid, mref, ref}}
 
       {:duplex_turn, ^ref, {:ok, _other}} ->
-        {:halt, {:done, pid, mref}}
+        {:halt, {:done, holder, pid, mref, ref}}
 
       {:DOWN, ^mref, :process, ^pid, _reason} ->
         {[duplex_error_event(:closed)], {:done, pid, nil}}
@@ -1325,12 +1460,20 @@ defmodule GenAgent.Backends.Claude do
     do: {[duplex_error_event(reason)], {:done, pid, mref}}
 
   defp next_turn_events({:done, _pid, _mref} = state), do: {:halt, state}
-  defp next_turn_events({:done, _pid, _mref, _ref} = state), do: {:halt, state}
+  defp next_turn_events({:done, _holder, _pid, _mref, _ref} = state), do: {:halt, state}
+  defp next_turn_events({:failed_turn, _holder, _pid, _mref} = state), do: {:halt, state}
 
   # Stopped before the turn's outcome: interrupt it so the session takes the
   # next prompt.
-  defp close_turn({:turn, pid, mref, ref}) do
+  defp close_turn({:turn, holder, pid, mref, ref}) do
     safe_call(fn -> DuplexSession.cancel(pid, ref) end)
+    Duplex.turn_ended(holder, :abandoned)
+    close_turn({:done, pid, mref})
+  end
+
+  # Ended on an error, such as the deadline: the CLI may not have settled.
+  defp close_turn({:failed_turn, holder, pid, mref}) do
+    Duplex.turn_ended(holder, :abandoned)
     close_turn({:done, pid, mref})
   end
 
@@ -1338,7 +1481,8 @@ defmodule GenAgent.Backends.Claude do
 
   # Ended on its result frame. The session sends the turn's reply right after
   # that frame, so it is queued here by the time the unsubscribe returns.
-  defp close_turn({:done, pid, mref, ref}) do
+  defp close_turn({:done, holder, pid, mref, ref}) do
+    Duplex.turn_ended(holder, :settled)
     close_turn({:done, pid, mref})
 
     receive do

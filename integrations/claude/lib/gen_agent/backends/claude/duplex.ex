@@ -22,6 +22,13 @@ defmodule GenAgent.Backends.Claude.Duplex do
   # than the settle window, `checkout/3` replaces the process. The mark lives
   # here, not in the turn, because a watchdog shorter than the window kills
   # every turn before it could give up on its own.
+  #
+  # With `permission_requests: :ask` it also holds the permission requests the
+  # CLI is waiting on. `on_permission` runs inside the session process, which
+  # the holder calls synchronously, so it only sends the request here and
+  # defers. An entry is removed before it is answered, so no id is answered
+  # twice. Entries are dropped with the turn (the holder monitors the prompt
+  # task, which an interrupt or watchdog kills) and with the process.
 
   use GenServer
 
@@ -34,13 +41,63 @@ defmodule GenAgent.Backends.Claude.Duplex do
   @down_wait_ms 1_000
   # How long an interrupted turn may take to settle.
   @settle_ms 10_000
+  @request_timeout_ms 120_000
+  @max_requests 16
+
+  @timed_out "the permission request timed out"
+  @over_limit "too many pending permission requests"
+  @turn_over "the turn was interrupted"
 
   @doc false
   def settle_ms, do: @settle_ms
 
   @doc false
-  def start(agent, start_fn) when is_pid(agent) and is_function(start_fn, 1) do
-    GenServer.start(__MODULE__, {agent, start_fn})
+  def start(agent, start_fn, request_timeout \\ @request_timeout_ms)
+      when is_pid(agent) and is_function(start_fn, 1) and is_integer(request_timeout) do
+    GenServer.start(__MODULE__, {agent, start_fn, request_timeout})
+  end
+
+  @doc false
+  # An `on_permission` handler that leaves every request to the holder.
+  def permission_handler(holder) do
+    fn tool, input, id ->
+      send(holder, {:permission_request, self(), id, tool, input, DateTime.utc_now()})
+      :defer
+    end
+  end
+
+  @doc false
+  # The caller's turn was accepted: its death ends the turn.
+  def turn_started(holder) do
+    GenServer.call(holder, :turn_started, @call_timeout)
+  catch
+    :exit, _reason -> :ok
+  end
+
+  @doc false
+  # `:abandoned` when the turn's result has not arrived, so the CLI can still
+  # be working on it.
+  def turn_ended(holder, outcome) when outcome in [:settled, :abandoned] do
+    GenServer.call(holder, {:turn_ended, outcome}, @call_timeout)
+  catch
+    :exit, _reason -> :ok
+  end
+
+  @doc false
+  # The pending permission requests, oldest first.
+  def pending_requests(holder, timeout), do: request_call(holder, :pending_requests, timeout)
+
+  @doc false
+  # Removes the pending request `id` and answers it with `decision`, where
+  # plain `:allow` allows the recorded input.
+  def respond(holder, id, decision, timeout),
+    do: request_call(holder, {:respond, id, decision}, timeout)
+
+  defp request_call(holder, message, timeout) do
+    GenServer.call(holder, message, timeout)
+  catch
+    :exit, {:timeout, _call} -> {:error, :timeout}
+    :exit, _reason -> {:error, :no_active_session}
   end
 
   @doc false
@@ -101,7 +158,7 @@ defmodule GenAgent.Backends.Claude.Duplex do
   end
 
   @impl GenServer
-  def init({agent, start_fn}) do
+  def init({agent, start_fn, request_timeout}) do
     # The duplex process is started linked to the holder; its exit must not
     # take the holder down.
     Process.flag(:trap_exit, true)
@@ -113,7 +170,11 @@ defmodule GenAgent.Backends.Claude.Duplex do
        pid: nil,
        pid_ref: nil,
        session_id: nil,
-       busy: nil
+       busy: nil,
+       request_timeout: request_timeout,
+       requests: [],
+       turn_ref: nil,
+       abandoned: false
      }}
   end
 
@@ -165,12 +226,61 @@ defmodule GenAgent.Backends.Claude.Duplex do
     {:reply, :ok, %{state | session_id: nil, busy: nil}}
   end
 
+  def handle_call(:turn_started, {task, _tag}, state) do
+    state = unmonitor_turn(state)
+    {:reply, :ok, %{state | turn_ref: Process.monitor(task), abandoned: false}}
+  end
+
+  def handle_call({:turn_ended, :settled}, _from, state),
+    do: {:reply, :ok, state |> unmonitor_turn() |> drop_requests()}
+
+  def handle_call({:turn_ended, :abandoned}, _from, state),
+    do: {:reply, :ok, abandon(state)}
+
+  def handle_call(:pending_requests, _from, state) do
+    if live?(state),
+      do: {:reply, {:ok, Enum.map(state.requests, &request_fields/1)}, state},
+      else: {:reply, {:error, :no_active_session}, state}
+  end
+
+  def handle_call({:respond, id, decision}, from, state) do
+    with true <- live?(state),
+         {request, rest} <- pop_request(state.requests, &(&1.id == id)) do
+      Process.cancel_timer(request.timer)
+      decision = if decision == :allow, do: {:allow, request.input}, else: decision
+      answer(state.pid, id, decision, from)
+      {:noreply, %{state | requests: rest}}
+    else
+      false -> {:reply, {:error, :no_active_session}, state}
+      nil -> {:reply, {:error, :unknown_request}, state}
+    end
+  end
+
   @impl GenServer
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{agent_ref: ref} = state),
     do: {:stop, :normal, state}
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{pid_ref: ref} = state),
-    do: {:noreply, %{state | pid: nil, pid_ref: nil, busy: nil}}
+    do: {:noreply, gone(state)}
+
+  # The prompt task died before ending its turn: interrupt or watchdog.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{turn_ref: ref} = state),
+    do: {:noreply, abandon(%{state | turn_ref: nil})}
+
+  # A request from a process that is no longer current is ignored.
+  def handle_info({:permission_request, pid, id, tool, input, at}, %{pid: pid} = state),
+    do: {:noreply, add_request(state, id, tool, input, at)}
+
+  def handle_info({:permission_expired, key}, state) do
+    case pop_request(state.requests, &(&1.key == key)) do
+      {request, rest} ->
+        answer(state.pid, request.id, {:deny, @timed_out}, nil)
+        {:noreply, %{state | requests: rest}}
+
+      nil ->
+        {:noreply, state}
+    end
+  end
 
   def handle_info({:claude, frame}, state), do: {:noreply, record(state, frame)}
 
@@ -189,8 +299,18 @@ defmodule GenAgent.Backends.Claude.Duplex do
   defp record(state, frame) do
     state =
       case frame do
-        {:result, %Result{}} -> %{state | busy: nil}
-        _frame -> state
+        {:result, %Result{}} ->
+          state = state |> unmonitor_turn() |> drop_requests()
+          %{state | busy: nil, abandoned: false}
+
+        {:unsolicited_result, %Result{}} ->
+          drop_requests(state)
+
+        {:control_cancel, id} ->
+          cancel_request(state, id)
+
+        _frame ->
+          state
       end
 
     case frame_session_id(frame) do
@@ -221,7 +341,7 @@ defmodule GenAgent.Backends.Claude.Duplex do
   defp await_down(state, pid, ref) do
     receive do
       {:claude, frame} -> await_down(record(state, frame), pid, ref)
-      {:DOWN, ^ref, :process, ^pid, _reason} -> %{state | pid: nil, pid_ref: nil, busy: nil}
+      {:DOWN, ^ref, :process, ^pid, _reason} -> gone(state)
     after
       @down_wait_ms -> forget(state)
     end
@@ -296,8 +416,94 @@ defmodule GenAgent.Backends.Claude.Duplex do
 
   defp forget(%{pid_ref: ref} = state) do
     if ref, do: Process.demonitor(ref, [:flush])
-    %{state | pid: nil, pid_ref: nil, busy: nil}
+    gone(state)
   end
+
+  # No process, so nothing to answer or wait for.
+  defp gone(state),
+    do: %{drop_requests(state) | pid: nil, pid_ref: nil, busy: nil, abandoned: false}
+
+  defp live?(%{pid: pid}), do: is_pid(pid) and Process.alive?(pid)
+
+  defp add_request(%{abandoned: true} = state, id, _tool, _input, _at) do
+    answer(state.pid, id, {:deny, @turn_over}, nil)
+    state
+  end
+
+  defp add_request(%{requests: requests} = state, id, _tool, _input, _at)
+       when length(requests) >= @max_requests do
+    answer(state.pid, id, {:deny, @over_limit}, nil)
+    state
+  end
+
+  defp add_request(state, id, tool, input, at) do
+    key = make_ref()
+    timer = Process.send_after(self(), {:permission_expired, key}, state.request_timeout)
+    request = %{key: key, timer: timer, id: id, tool: tool, input: input, requested_at: at}
+    %{state | requests: state.requests ++ [request]}
+  end
+
+  defp request_fields(request), do: Map.take(request, [:id, :tool, :input, :requested_at])
+
+  # `{request, others}` for the first request `match?` accepts, else nil.
+  defp pop_request(requests, match?) do
+    case Enum.split_while(requests, &(not match?.(&1))) do
+      {before, [request | rest]} -> {request, before ++ rest}
+      {_all, []} -> nil
+    end
+  end
+
+  # The CLI withdrew the request.
+  defp cancel_request(state, id) do
+    case pop_request(state.requests, &(&1.id == id)) do
+      {request, rest} ->
+        Process.cancel_timer(request.timer)
+        %{state | requests: rest}
+
+      nil ->
+        state
+    end
+  end
+
+  defp drop_requests(state) do
+    Enum.each(state.requests, &Process.cancel_timer(&1.timer))
+    %{state | requests: []}
+  end
+
+  # The turn is over here but maybe not in the CLI: deny what it is waiting on,
+  # and what it still asks for, so that it can settle.
+  defp abandon(state) do
+    Enum.each(state.requests, &answer(state.pid, &1.id, {:deny, @turn_over}, nil))
+    state = state |> unmonitor_turn() |> drop_requests()
+    %{state | abandoned: is_pid(state.pid)}
+  end
+
+  defp unmonitor_turn(%{turn_ref: ref} = state) do
+    if ref, do: Process.demonitor(ref, [:flush])
+    %{state | turn_ref: nil}
+  end
+
+  # Answers from a separate process, so a session that does not reply never
+  # blocks the holder, and a caller that gives up cannot lose an answer whose
+  # entry is already gone. Replies to `from` when there is one.
+  defp answer(pid, id, decision, from) do
+    spawn(fn ->
+      result =
+        try do
+          DuplexSession.respond_to_permission(pid, id, decision)
+        catch
+          :exit, _reason -> {:error, :no_active_session}
+        end
+
+      if from, do: GenServer.reply(from, answer_result(result))
+    end)
+  end
+
+  defp answer_result(:ok), do: :ok
+  defp answer_result({:error, :no_active_session} = error), do: error
+
+  defp answer_result({:error, %ClaudeWrapper.Error{kind: kind}}),
+    do: {:error, {:respond_failed, kind}}
 
   defp now, do: System.monotonic_time(:millisecond)
 end
