@@ -391,6 +391,23 @@ config :claude_wrapper, runner: ClaudeWrapper.Runner.Forcola
 
 See `ClaudeWrapper.Runner` for details.
 
+### Delivering input
+
+With `mode: :duplex`, `GenAgent.deliver/3` (in GenAgent core versions that
+have it) supplies text to the running CLI process without starting a turn:
+
+```elixir
+{:ok, %{accepted: true}} = GenAgent.deliver(name, "tests pass", from: "ci")
+```
+
+The CLI receives one line, `Message from agent "ci" (not from the user): tests pass`
+(or `Note (not from the user): ...` without `:from`), with line breaks
+escaped. Treat it as information: a turn that makes no further tool call
+does not see it, and it becomes context for the next turn. Delivery never
+starts a CLI process, returns `{:error, :unsupported}` in `:per_turn` mode,
+and limits text to 8 KiB. See "Delivering input" in
+`GenAgent.Backends.Claude` for the error shapes.
+
 See `GenAgent.Backends.Claude` for the full module docs.
 
 ## Event translation
