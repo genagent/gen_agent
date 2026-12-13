@@ -252,7 +252,15 @@ defmodule GenAgent.Server do
       reply_to_pending_asks(data, reason)
     end
 
-    if data.delivery, do: cleanup_task(data.delivery)
+    if data.delivery do
+      cleanup_task(data.delivery)
+      outcome = {:error, {:agent_terminated, reason}}
+      reply_delivery(data, data.delivery.request, outcome)
+
+      Enum.each(data.delivery_queue, fn {_monitor, request} ->
+        reply_delivery(data, request, outcome)
+      end)
+    end
 
     if data.current_request do
       cleanup_task(data.current_request)
@@ -589,19 +597,23 @@ defmodule GenAgent.Server do
   # ---------------------------------------------------------------------------
 
   defp dispatch_event({:call, from}, {:deliver, text, mode, source}, state, data) do
-    request = %{from: from, text: text, mode: mode, source: source}
+    # A queued :context may start after the turn ends. Keep the requested
+    # mode for dispatch and the effective mode at arrival for telemetry.
+    request = %{
+      from: from,
+      text: text,
+      mode: mode,
+      telemetry_mode: if(state == :processing, do: :join, else: mode),
+      source: source
+    }
 
     cond do
-      reason = delivery_rejection(data, mode) ->
+      reason = delivery_admission_error(data, mode) ->
         reply_delivery(data, request, {:error, reason})
         :keep_state_and_data
 
       is_nil(data.delivery) ->
         start_delivery(data, state, request)
-
-      length(data.delivery_queue) >= @max_queued_deliveries ->
-        reply_delivery(data, request, {:error, :deliver_busy})
-        :keep_state_and_data
 
       true ->
         monitor = Process.monitor(elem(from, 0), tag: :delivery_caller_down)
@@ -1230,17 +1242,47 @@ defmodule GenAgent.Server do
     end
   end
 
+  # The FIFO head would dispatch immediately if delivery were finished.
+  # Exclude it only at admission so cancellation and dequeue accounting
+  # continue to use the actual mailbox contents.
+  defp prompt_overload(
+         %Data{delivery: active, current_request: nil, halted: false, self_chain: nil} = data,
+         incoming_bytes
+       )
+       when not is_nil(active) do
+    case :queue.peek(data.mailbox) do
+      :empty ->
+        nil
+
+      {:value, {_, _, head}} ->
+        prompt_overload(
+          data,
+          incoming_bytes,
+          :queue.len(data.mailbox) - 1,
+          data.pending_prompt_bytes - :erlang.external_size(head)
+        )
+    end
+  end
+
+  defp prompt_overload(data, incoming_bytes) do
+    prompt_overload(data, incoming_bytes, :queue.len(data.mailbox), data.pending_prompt_bytes)
+  end
+
+  defp prompt_overload(data, incoming_bytes, count, bytes) do
+    overload_reason(
+      :prompts,
+      count,
+      bytes,
+      incoming_bytes,
+      data.max_pending_prompts,
+      data.max_pending_prompt_bytes
+    )
+  end
+
   defp enqueue_prompt(data, request_ref, kind, prompt) do
     incoming_bytes = :erlang.external_size(prompt)
 
-    case overload_reason(
-           :prompts,
-           :queue.len(data.mailbox),
-           data.pending_prompt_bytes,
-           incoming_bytes,
-           data.max_pending_prompts,
-           data.max_pending_prompt_bytes
-         ) do
+    case prompt_overload(data, incoming_bytes) do
       nil ->
         mailbox = :queue.in({request_ref, kind, prompt}, data.mailbox)
         emit_mailbox_queued(data.name, :queue.len(mailbox))
@@ -2174,6 +2216,24 @@ defmodule GenAgent.Server do
 
   defp decision_to_transition({:halt, state}), do: {:halt, state}
 
+  # Close admission behind a waiting turn without rejecting deliveries
+  # that were already in line when the prompt arrived.
+  defp delivery_admission_error(data, mode) do
+    cond do
+      data.halted -> :halted
+      waiting_turn?(data) -> :deliver_busy
+      length(data.delivery_queue) >= @max_queued_deliveries -> :deliver_busy
+      true -> delivery_rejection(data, mode)
+    end
+  end
+
+  defp waiting_turn?(%Data{current_request: nil, delivery: active} = data)
+       when not is_nil(active) do
+    not is_nil(data.self_chain) or not :queue.is_empty(data.mailbox)
+  end
+
+  defp waiting_turn?(_data), do: false
+
   defp delivery_rejection(data, mode) do
     cond do
       data.halted -> :halted
@@ -2290,7 +2350,7 @@ defmodule GenAgent.Server do
       %{bytes: byte_size(request.text)},
       %{
         agent: data.name,
-        mode: request.mode,
+        mode: request.telemetry_mode,
         from_set: not is_nil(request.source),
         outcome: outcome
       }

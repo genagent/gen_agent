@@ -741,7 +741,9 @@ defmodule GenAgent do
   `:erlang.external_size/1` of each queued prompt or notification payload
   (including ordinary OTP messages deferred for `c:handle_info/2`),
   not the entire process memory. The active prompt and notifications
-  handled immediately while idle are not pending. Self-chaining has one
+  handled immediately while idle are not pending. One idle prompt waiting
+  solely for input delivery uses neither the count nor the byte budget,
+  even when those limits are zero. Self-chaining has one
   reserved slot outside the prompt count limit, but its payload must fit
   `:max_pending_prompt_bytes`.
 
@@ -1128,6 +1130,11 @@ defmodule GenAgent do
 
   New turns wait for active and queued deliveries to finish or time out,
   so idle context accepted before a prompt reaches the backend first.
+  Once an idle agent has a prompt or self-chain waiting on delivery,
+  it rejects new deliveries with `{:error, :deliver_busy}` until the
+  earlier deliveries drain. At most 17 workers can delay that turn,
+  with a combined callback budget of 34 seconds.
+
   Stream events, completion, interruption and the turn watchdog continue
   while delivery runs. Each delivery needs a free task supervisor slot in
   addition to any prompt task. A full supervisor returns
@@ -1143,11 +1150,15 @@ defmodule GenAgent do
   Each worker has two seconds from dispatch. On
   `{:error, {:deliver_failed, :timeout}}` the outcome is unknown. An
   adapter may still deliver input it has received, even on a later turn.
-  Do not retry blindly.
+  On orderly shutdown, active and queued delivery calls receive
+  `{:error, {:agent_terminated, reason}}`. The active delivery's outcome
+  is also unknown. Do not retry blindly.
 
   `:timeout` sets the caller's wait in milliseconds (default `:infinity`),
   including queue time. A call timeout exits the caller unless caught.
-  It does not cancel a running worker.
+  A timeout does not cancel a running worker. If the caller catches the
+  exit and stays alive, a queued delivery still runs subject to the
+  state checks above.
   """
   @spec deliver(name(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def deliver(name, text, opts \\ []) do

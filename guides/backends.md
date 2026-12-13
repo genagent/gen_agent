@@ -66,11 +66,14 @@ one spare task supervisor slot. It receives the original session even
 after a checkpoint. The agent can still stream, complete or interrupt a turn.
 
 The agent runs one delivery at a time and queues up to 16 more in order.
-Further calls return `{:error, :deliver_busy}`. New turns wait for those
-deliveries, so earlier idle context reaches the backend before a prompt.
-Each worker has a two-second limit. On `{:error, {:deliver_failed, :timeout}}`
-the outcome is unknown. The adapter may still deliver the input, so avoid
-automatic retries.
+New turns wait for earlier deliveries. Once a prompt or self-chain is
+waiting on an idle agent, new deliveries return `{:error, :deliver_busy}`.
+This bounds the delivery wait to 17 two-second callback budgets (34 seconds).
+
+The outcome is unknown after `{:error, {:deliver_failed, :timeout}}` or
+when shutdown interrupts an active delivery. A caller that catches its
+own timeout and stays alive also keeps its place in the queue. Avoid
+automatic retries because the adapter may still deliver the input.
 
 ### The event stream
 

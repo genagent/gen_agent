@@ -49,12 +49,15 @@ defmodule GenAgent.Telemetry do
 
   ## Content-free input delivery
 
-  Each `GenAgent.deliver/3` call handled by the agent emits
+  Each `GenAgent.deliver/3` call the agent answers emits
   `[:gen_agent, :input, :delivered]` on success or
   `[:gen_agent, :input, :delivery_failed]` on error. The measurement
-  `bytes` counts input bytes. Metadata includes `agent`, effective `mode`,
+  `bytes` counts input bytes. Metadata includes `agent`, the effective
+  `mode` at arrival (`:join` during a turn, even on rejection),
   `from_set` (boolean) and `outcome` (`:ok` or `:error`). Text, provenance
-  labels, receipts and error details are excluded.
+  labels, receipts and error details are excluded. Orderly shutdown emits
+  one failure per active or queued delivery. Queued calls dropped when
+  their caller dies have no reply or delivery event.
 
   ## Local agent events
 
