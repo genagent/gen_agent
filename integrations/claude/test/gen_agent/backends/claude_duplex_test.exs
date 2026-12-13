@@ -18,7 +18,7 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
                     function_exported?(GenAgent, :reset_session, 1)
 
   # Neither is GenAgent.deliver/3 (added after 0.14.0).
-  @compile {:no_warn_undefined, {GenAgent, :deliver, 3}}
+  @compile {:no_warn_undefined, [{GenAgent, :deliver, 2}, {GenAgent, :deliver, 3}]}
   @deliver? Code.ensure_loaded?(GenAgent) and function_exported?(GenAgent, :deliver, 3)
 
   defmodule Agent do
