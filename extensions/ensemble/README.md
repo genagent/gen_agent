@@ -66,7 +66,7 @@ and 0.9.
 
 ```elixir
 def deps do
-  [{:gen_agent_ensemble, "~> 0.8.4"}] # x-release-please-version
+  [{:gen_agent_ensemble, "~> 0.8.5"}] # x-release-please-version
 end
 ```
 
