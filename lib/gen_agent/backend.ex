@@ -291,7 +291,35 @@ defmodule GenAgent.Backend do
   @callback deliver(session(), text :: String.t(), opts :: keyword()) ::
               {:ok, receipt :: map()} | {:error, term()}
 
+  @doc """
+  List the questions the session is waiting for the host to answer. Optional.
+
+  Implement it together with `c:respond/3`. It runs like `c:deliver/3`: in a
+  linked worker that is killed after two seconds, with the session from the
+  start of the turn while a turn is running. Return quickly and never wait
+  for the turn. Because that session handle can be older than the request,
+  keep pending requests somewhere the handle can reach, such as a process.
+  """
+  @callback pending_requests(session()) ::
+              {:ok, [GenAgent.Request.t()]} | {:error, term()}
+
+  @doc """
+  Answer one pending request. Optional; implement it together with
+  `c:pending_requests/1`.
+
+  Check and remove the request in one step, so that one id is answered at
+  most once. Return `{:error, :unknown_request}`, and do nothing, for an id
+  that is not pending: already answered, expired, its turn ended or
+  interrupted, the session reset, or issued by another session. Core calls
+  this at most once per `GenAgent.respond/4` call and never retries. It runs
+  under the same worker and time limit as `c:pending_requests/1`.
+  """
+  @callback respond(session(), request_id :: binary(), GenAgent.Request.decision()) ::
+              :ok | {:error, term()}
+
   @optional_callbacks [
+    pending_requests: 1,
+    respond: 3,
     deliver: 3,
     check_options: 1,
     options_schema: 0,
@@ -303,12 +331,22 @@ defmodule GenAgent.Backend do
   ]
 
   @doc """
-  Check whether a backend exports `c:deliver/3` without starting a session.
+  Check for an optional feature without starting a session.
+
+    * `:deliver` - the backend exports `c:deliver/3`.
+    * `:requests` - the backend exports both `c:pending_requests/1` and
+      `c:respond/3`.
+
   Individual sessions can still return `{:error, :unsupported}`.
   """
-  @spec supports?(module(), :deliver) :: boolean()
+  @spec supports?(module(), :deliver | :requests) :: boolean()
   def supports?(backend, :deliver) do
     Code.ensure_loaded?(backend) and function_exported?(backend, :deliver, 3)
+  end
+
+  def supports?(backend, :requests) do
+    Code.ensure_loaded?(backend) and function_exported?(backend, :pending_requests, 1) and
+      function_exported?(backend, :respond, 3)
   end
 
   @doc """

@@ -272,6 +272,8 @@ defmodule GenAgent do
     * `notify/2` -- push an external event into `c:handle_event/2`.
     * `notify_ack/3` -- acknowledge in-memory notification admission.
     * `deliver/3` -- supply information without starting a turn.
+    * `pending_requests/2` -- list the backend's questions for the host.
+    * `respond/4` -- answer one of them.
     * `interrupt/1` -- cancel an in-flight turn.
     * `interrupt_request/3` -- acknowledge cancellation for a matching request ref.
     * `cancel_request/3` -- remove a queued tell by its request ref.
@@ -282,8 +284,19 @@ defmodule GenAgent do
     * `stop/2` -- terminate an agent under its caller-owned supervisor.
     * `whereis/1` -- look up an agent's pid.
 
+  ## Pending requests
+
+  A backend that pauses a turn to ask the host something, such as whether a
+  tool may run, can expose those questions with `pending_requests/2` and take
+  an answer with `respond/4`. Both work while the turn is running. Core adds
+  no authorization policy: who may answer is the host's concern. A reply
+  that loses to completion, interrupt, reset or a replacement agent gets
+  `{:error, :unknown_request}` and has no effect. The README has a full
+  example.
+
   ## Data types
 
+    * `GenAgent.Request` -- a question waiting for the host's answer.
     * `GenAgent.Event` -- a normalized event emitted by a backend during a turn.
     * `GenAgent.Response` -- the result of a completed turn delivered to
       `c:handle_response/3`.
@@ -299,6 +312,7 @@ defmodule GenAgent do
     * `[:gen_agent, :halted]`
     * `[:gen_agent, :terminated]`
     * `[:gen_agent, :input, :delivered | :delivery_failed]`
+    * `[:gen_agent, :request, :responded | :respond_failed]`
 
   Use the content-free turn and delivery events for metrics. The input rejection, halted and
   terminated events can include raw reasons and agent state.
@@ -1186,6 +1200,84 @@ defmodule GenAgent do
   end
 
   @doc """
+  List the questions the agent's backend is waiting for the host to answer,
+  such as tool permission requests. See `GenAgent.Request`; its `input` and
+  `raw` fields can hold sensitive content.
+
+  Works while a turn is running, which is when requests exist. The backend
+  must export both `c:GenAgent.Backend.pending_requests/1` and
+  `c:GenAgent.Backend.respond/3`, otherwise this returns
+  `{:error, :unsupported}`. The list is a snapshot: a request in it can be
+  gone before you answer it.
+
+  Runs through the same bounded worker as `deliver/3`: one call at a time
+  across `deliver/3`, `pending_requests/2` and `respond/4`, up to 16 more
+  waiting in arrival order, and a two second limit on each backend callback.
+  A call can therefore wait behind a slow delivery, but never blocks the
+  agent. While queued or running, it holds back new turns and
+  `reset_session/2`, like a delivery.
+
+  `:timeout` sets the call timeout in milliseconds (default `:infinity`).
+  Errors are `:not_found`, `:unsupported`, `:halted`, `:requests_busy` (the
+  queue is full, or a waiting turn has closed admission),
+  `{:agent_terminated, reason}`, `{:pending_requests_failed, reason}` and
+  errors returned by the backend.
+  """
+  @spec pending_requests(name(), keyword()) ::
+          {:ok, [GenAgent.Request.t()]} | {:error, term()}
+  def pending_requests(name, opts \\ []) do
+    call(name, :pending_requests, Keyword.get(opts, :timeout, @default_call_timeout))
+  end
+
+  @doc """
+  Answer one pending request.
+
+  `decision` is `:allow`, `{:allow, input}` to allow it with a different
+  input map, or `{:deny, reason}` with a binary reason. An id that is not a
+  non-empty binary returns `{:error, :invalid_request_id}` and any other
+  decision `{:error, :invalid_decision}`, without reaching the backend.
+
+  Core does not authorize the answer: any process that can call this can
+  allow a tool. Deciding who may answer is the host's job.
+
+  A request is answered at most once. Core calls the backend at most once per
+  call and never retries. A reply that loses to completion, interrupt,
+  session reset or a replacement agent under the same name gets
+  `{:error, :unknown_request}` from the adapter and has no effect.
+
+  Scheduling, `:timeout` and the errors raised by core are as for
+  `pending_requests/2`. Errors returned by the backend pass through
+  unchanged. A crash, invalid return or the two second limit returns
+  `{:error, {:respond_failed, reason}}`. After
+  `{:error, {:respond_failed, :timeout}}`, `{:agent_terminated, reason}` or a
+  call timeout the outcome is unknown: the backend may have applied the
+  answer. A call timeout does not cancel a queued or running reply.
+  """
+  @spec respond(name(), binary(), GenAgent.Request.decision(), keyword()) ::
+          :ok | {:error, term()}
+  def respond(name, request_id, decision, opts \\ []) do
+    cond do
+      not is_binary(request_id) or request_id == "" ->
+        {:error, :invalid_request_id}
+
+      not valid_decision?(decision) ->
+        {:error, :invalid_decision}
+
+      true ->
+        call(
+          name,
+          {:respond, request_id, decision},
+          Keyword.get(opts, :timeout, @default_call_timeout)
+        )
+    end
+  end
+
+  defp valid_decision?(:allow), do: true
+  defp valid_decision?({:allow, input}), do: is_map(input)
+  defp valid_decision?({:deny, reason}), do: is_binary(reason)
+  defp valid_decision?(_decision), do: false
+
+  @doc """
   Interrupt an in-flight turn.
 
   Kills the prompt task and delivers `{:error, :interrupted}` to the
@@ -1271,8 +1363,8 @@ defmodule GenAgent do
   Reset an agent's backend conversation context without restarting the agent.
 
   The backend must implement `c:GenAgent.Backend.reset_session/1`. This
-  call returns `{:error, :busy}` during a turn or delivery to protect
-  the active session. Callback state and queued prompts
+  call returns `{:error, :busy}` during a turn, delivery or pending-request
+  call to protect the active session. Callback state and queued prompts
   are preserved. A backend without the callback returns
   `{:error, :unsupported}`. Returns `{:error, :not_found}` if the agent
   is not registered. The default call timeout is `:infinity`.
