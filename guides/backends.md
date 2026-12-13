@@ -28,7 +28,7 @@ Three callbacks are required:
 - `terminate_session/1` releases whatever the session holds and
   returns `:ok`.
 
-Four callbacks are optional. The server checks each one with
+The server checks optional turn and session callbacks with
 `function_exported?/3` before calling it:
 
 - `prompt/3` is the same as `prompt/2` plus a context map carrying a
@@ -43,6 +43,26 @@ Four callbacks are optional. The server checks each one with
   calls this callback with the ID and the backend options returned by
   `init_agent/1`. If the callback is absent, startup fails with
   `{:error, {:backend_start_failed, {:resume_unsupported, backend}}}`.
+
+### Delivering information
+
+Check `GenAgent.Backend.supports?(backend, :deliver)` before offering
+live input. A particular session can still return `{:error, :unsupported}`.
+
+    GenAgent.deliver(name, "The build finished successfully", from: "CI")
+
+Both modes request `:join` during a turn. When idle, the default returns
+`{:error, :idle}` and `mode: :context` supplies context without starting
+a turn. The agent decides when it handles the call and never replays it.
+
+A receipt confirms acceptance. The model may treat the input as incidental,
+or see it only on the next turn if no tool call remains. For instructions,
+queue a turn with `GenAgent.tell/3` or call `GenAgent.interrupt/1` then
+`GenAgent.tell/3` to replace the running turn.
+
+Implement `c:GenAgent.Backend.deliver/3` only if the session can accept
+input independently of the prompt task. The agent waits up to two seconds
+for the callback, which receives the original session even after a checkpoint.
 
 ### The event stream
 

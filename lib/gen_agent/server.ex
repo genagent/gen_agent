@@ -18,6 +18,7 @@ defmodule GenAgent.Server do
   alias GenAgent.{Event, Response}
   require Logger
 
+  @delivery_timeout 2_000
   @default_watchdog_ms :timer.minutes(10)
   @default_max_tell_results 100
   @default_max_tell_result_bytes 8_388_608
@@ -564,6 +565,29 @@ defmodule GenAgent.Server do
       end
 
     {:keep_state_and_data, [{:reply, from, reply}]}
+  end
+
+  # ---------------------------------------------------------------------------
+  # deliver -- independent of the prompt queue and request lifecycle
+  # ---------------------------------------------------------------------------
+
+  defp dispatch_event({:call, from}, {:deliver, text, mode, source}, state, data) do
+    mode = if state == :processing, do: :join, else: mode
+    result = deliver(data, text, mode, source)
+
+    {event, outcome} =
+      case result do
+        {:ok, _} -> {:delivered, :ok}
+        {:error, _} -> {:delivery_failed, :error}
+      end
+
+    :telemetry.execute(
+      [:gen_agent, :input, event],
+      %{bytes: byte_size(text)},
+      %{agent: data.name, mode: mode, from_set: not is_nil(source), outcome: outcome}
+    )
+
+    {:keep_state_and_data, [{:reply, from, result}]}
   end
 
   # ---------------------------------------------------------------------------
@@ -1460,6 +1484,7 @@ defmodule GenAgent.Server do
         current = %{
           request_ref: request_ref,
           attempt: attempt,
+          initial_session: backend_session,
           task_ref: task.ref,
           task_pid: task.pid,
           kind: kind,
@@ -2096,6 +2121,53 @@ defmodule GenAgent.Server do
     do: {{:prompt, prompt}, state}
 
   defp decision_to_transition({:halt, state}), do: {:halt, state}
+
+  defp deliver(data, text, mode, source) do
+    cond do
+      data.halted ->
+        {:error, :halted}
+
+      not GenAgent.Backend.supports?(data.backend, :deliver) ->
+        {:error, :unsupported}
+
+      mode == :join and is_nil(data.current_request) ->
+        {:error, :idle}
+
+      true ->
+        session =
+          if data.current_request,
+            do: data.current_request.initial_session,
+            else: data.backend_session
+
+        run_delivery(data.task_supervisor, data.backend, session, text, mode: mode, from: source)
+    end
+  end
+
+  defp run_delivery(supervisor, backend, session, text, opts) do
+    task =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        invoke_delivery(backend, session, text, opts)
+      end)
+
+    case Task.yield(task, @delivery_timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, _} -> {:error, {:deliver_failed, :exit}}
+      nil -> {:error, {:deliver_failed, :timeout}}
+    end
+  catch
+    kind, _ -> {:error, {:deliver_failed, kind}}
+  end
+
+  defp invoke_delivery(backend, session, text, opts) do
+    case backend.deliver(session, text, opts) do
+      {:ok, receipt} = result when is_map(receipt) -> result
+      {:error, _} = result -> result
+      _ -> {:error, {:deliver_failed, :invalid_return}}
+    end
+  catch
+    kind, reason ->
+      {:error, {:deliver_failed, {kind, callback_failure_kind(reason)}}}
+  end
 
   defp reset_backend_session(data) do
     if function_exported?(data.backend, :reset_session, 1) do

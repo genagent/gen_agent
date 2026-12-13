@@ -47,6 +47,15 @@ defmodule GenAgent.Telemetry do
   them to correlate traces, not as unbounded metric labels. The
   bounded `origin` and `reason_kind` fields are suitable dimensions.
 
+  ## Content-free input delivery
+
+  Each `GenAgent.deliver/3` call handled by the agent emits
+  `[:gen_agent, :input, :delivered]` on success or
+  `[:gen_agent, :input, :delivery_failed]` on error. The measurement
+  `bytes` counts input bytes. Metadata includes `agent`, effective `mode`,
+  `from_set` (boolean) and `outcome` (`:ok` or `:error`). Text, provenance
+  labels, receipts and error details are excluded.
+
   ## Local agent events
 
   These events are for trusted, in-process observers:
