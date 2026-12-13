@@ -1081,8 +1081,9 @@ defmodule GenAgent.Backends.Claude do
   # frames not yet read. The process is subscribed only until close_turn/1.
   defp next_turn_events({:turn, pid, mref, ref} = state) do
     receive do
+      # The turn's {:duplex_turn, ref, _} reply follows; close_turn/1 drops it.
       {:claude, ^ref, {:result, %Result{} = result}} ->
-        {[result_stream_event(result)], {:done, pid, mref}}
+        {[result_stream_event(result)], {:done, pid, mref, ref}}
 
       {:claude, ^ref, frame} ->
         {frame_stream_events(frame), state}
@@ -1110,6 +1111,7 @@ defmodule GenAgent.Backends.Claude do
     do: {[duplex_error_event(reason)], {:done, pid, mref}}
 
   defp next_turn_events({:done, _pid, _mref} = state), do: {:halt, state}
+  defp next_turn_events({:done, _pid, _mref, _ref} = state), do: {:halt, state}
 
   # Stopped before the turn's outcome: interrupt it so the session takes the
   # next prompt.
@@ -1119,6 +1121,18 @@ defmodule GenAgent.Backends.Claude do
   end
 
   defp close_turn({:failed, pid, mref, _reason}), do: close_turn({:done, pid, mref})
+
+  # Ended on its result frame. The session sends the turn's reply right after
+  # that frame, so it is queued here by the time the unsubscribe returns.
+  defp close_turn({:done, pid, mref, ref}) do
+    close_turn({:done, pid, mref})
+
+    receive do
+      {:duplex_turn, ^ref, _outcome} -> :ok
+    after
+      0 -> :ok
+    end
+  end
 
   # The session sends no frame after its unsubscribe reply, and the frames it
   # sent before are already queued here, so none is left behind in a process
