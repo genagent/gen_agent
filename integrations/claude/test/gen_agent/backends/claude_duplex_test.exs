@@ -245,28 +245,34 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
   describe "earlier turns' frames" do
     # Stands in for ClaudeWrapper.DuplexSession, answering the calls the
-    # backend makes. On send_async it sends the caller `stale` frames (an
-    # earlier turn's, which the session broadcast before this send), then
-    # replies. Like the real session, which sees the CLI's output for the
-    # prompt only after a round trip, it sends the `fresh` frames and then the
-    # turn's {:duplex_turn, ref, {:ok, result}} reply a little later.
+    # backend makes, and tags frames as a turn-tagged subscription does. On
+    # send_async it sends the caller `stale` frames (an earlier turn's, which
+    # the session broadcast before this send, tagged with that turn's ref, and
+    # frames outside any turn, tagged nil), then replies. Like the real
+    # session, which sees the CLI's output for the prompt only after a round
+    # trip, it then sends the `late` frames (the earlier turn's, arriving
+    # after this turn started), this turn's `fresh` frames and the turn's
+    # {:duplex_turn, ref, {:ok, result}} reply a little later.
     #
     # With `queued: true` it instead suspends the caller, replies, sends the
-    # fresh frames and the turn's reply, and resumes it: the caller then finds
-    # this turn's frames already queued behind the send's reply, as after a
-    # stall longer than the CLI's round trip.
+    # rest, and resumes it: the caller then finds this turn's frames already
+    # queued behind the send's reply, as after a stall longer than the CLI's
+    # round trip.
     defmodule ScriptedSession do
       use GenServer
 
-      def init(script), do: {:ok, script}
+      def init(script), do: {:ok, Map.put(script, :earlier, make_ref())}
 
-      def handle_call({:subscribe, _pid}, _from, script), do: {:reply, :ok, script}
+      def handle_call({:subscribe, _pid, :tagged}, _from, script), do: {:reply, :ok, script}
+      def handle_call({:subscribe, _pid, :plain}, _from, script), do: {:reply, :ok, script}
       def handle_call({:unsubscribe, _pid}, _from, script), do: {:reply, :ok, script}
       def handle_call({:cancel, _ref}, _from, script), do: {:reply, :ok, script}
 
       def handle_call({:send_async, _prompt, caller, _timeout}, from, script) do
         ref = make_ref()
-        Enum.each(script.stale, &send(caller, {:claude, &1}))
+        Enum.each(script.stale, &send(caller, {:claude, script.earlier, &1}))
+        unsolicited = ClaudeWrapper.Result.from_json(%{"type" => "result", "result" => "IDLE"})
+        send(caller, {:claude, nil, {:unsolicited_result, unsolicited}})
 
         if script[:queued] do
           :erlang.suspend_process(caller)
@@ -287,8 +293,22 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       end
 
       defp cli_output(caller, ref, script) do
-        Enum.each(script.fresh, &send(caller, {:claude, &1}))
+        Enum.each(script[:late] || [], &send(caller, {:claude, script.earlier, &1}))
+        Enum.each(script.fresh, &send(caller, {:claude, ref, &1}))
+        send(caller, {:claude, nil, text_delta_frame("IDLE")})
         send(caller, {:duplex_turn, ref, {:ok, script.reply}})
+      end
+
+      def text_delta_frame(text) do
+        {:stream_event,
+         %{
+           "type" => "stream_event",
+           "event" => %{
+             "type" => "content_block_delta",
+             "index" => 0,
+             "delta" => %{"type" => "text_delta", "text" => text}
+           }
+         }}
       end
     end
 
@@ -298,7 +318,10 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
     end
 
     defp result(text, session_id),
-      do: %ClaudeWrapper.Result{result: text, session_id: session_id}
+      do: ClaudeWrapper.Result.from_json(result_line(text, session_id))
+
+    defp result_line(text, session_id),
+      do: %{"type" => "result", "result" => text, "session_id" => session_id}
 
     defp assistant(text, call_id) do
       content = [
@@ -309,17 +332,7 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       {:assistant, %{"type" => "assistant", "message" => %{"content" => content}}}
     end
 
-    defp text_delta(text) do
-      {:stream_event,
-       %{
-         "type" => "stream_event",
-         "event" => %{
-           "type" => "content_block_delta",
-           "index" => 0,
-           "delta" => %{"type" => "text_delta", "text" => text}
-         }
-       }}
-    end
+    defp text_delta(text), do: ScriptedSession.text_delta_frame(text)
 
     defp stale_frames do
       [text_delta("STALE"), assistant("STALE", "stale-call"), {:result, result("STALE", "s")}]
@@ -365,10 +378,6 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       assert inspect(events) =~ "fresh-call"
     end
 
-    # Fails: the drain cannot tell this turn's queued frames from earlier ones,
-    # so it drops them; only the result comes back, from the turn's reply.
-    # genagent/claude_wrapper_ex#383 tags frames with their turn, the real fix.
-    @tag :known_gap
     test "this turn's frames queued before the turn is read build its response", context do
       name =
         scripted(context, %{
@@ -380,12 +389,45 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
       assert {:ok, reply} = GenAgent.ask(name, "hello")
       assert reply.text == "FRESH"
+      assert reply.session_id == "fresh-session"
       refute inspect(reply) =~ "STALE"
+      refute inspect(reply) =~ "IDLE"
       assert inspect(reply.events) =~ "fresh-call"
 
       events = observed()
       refute inspect(events) =~ "STALE"
+      refute inspect(events) =~ "IDLE"
       assert inspect(events) =~ "fresh-call"
+      assert Enum.any?(events, &match?({:session, %{session_id: "fresh-session"}}, &1))
+    end
+
+    test "an interrupted turn's late frames are not the next turn's", context do
+      # The earlier turn's frames arrive after this turn's send was accepted,
+      # interleaved before this turn's own, queued or not.
+      for queued <- [false, true] do
+        name =
+          scripted(context, %{
+            stale: [],
+            late: stale_frames(),
+            fresh: fresh_frames(),
+            reply: result("FRESH", "fresh-session"),
+            queued: queued
+          })
+
+        assert {:ok, reply} = GenAgent.ask(name, "hello")
+        assert reply.text == "FRESH"
+        assert reply.session_id == "fresh-session"
+        refute inspect(reply) =~ "STALE"
+        refute inspect(reply) =~ "stale-call"
+        assert inspect(reply.events) =~ "fresh-call"
+
+        events = observed()
+        refute inspect(events) =~ "STALE"
+        refute inspect(events) =~ "stale-call"
+        assert inspect(events) =~ "fresh-call"
+
+        GenAgent.stop(name)
+      end
     end
 
     test "the turn's reply completes the turn when its result frame is missing", context do
@@ -467,18 +509,19 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
       def init(test) do
         send(test, {:dying_started, self()})
-        {:ok, MapSet.new()}
+        {:ok, %{}}
       end
 
-      def handle_call({:subscribe, pid}, _from, subs), do: {:reply, :ok, MapSet.put(subs, pid)}
+      def handle_call({:subscribe, pid, mode}, _from, subs),
+        do: {:reply, :ok, Map.put(subs, pid, mode)}
 
       def handle_call({:unsubscribe, pid}, _from, subs),
-        do: {:reply, :ok, MapSet.delete(subs, pid)}
+        do: {:reply, :ok, Map.delete(subs, pid)}
 
       def handle_call({:send_async, _prompt, caller, _timeout}, _from, subs) do
         ref = make_ref()
-        result = %ClaudeWrapper.Result{result: "ok", session_id: nil}
-        send(caller, {:claude, {:result, result}})
+        result = ClaudeWrapper.Result.from_json(%{"type" => "result", "result" => "ok"})
+        send(caller, {:claude, ref, {:result, result}})
         send(caller, {:duplex_turn, ref, {:ok, result}})
         {:reply, {:ok, ref}, subs}
       end
@@ -486,7 +529,11 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       def handle_call(_request, _from, subs), do: {:reply, :ok, subs}
 
       def handle_info({:emit_and_die, frame}, subs) do
-        Enum.each(subs, &send(&1, {:claude, frame}))
+        Enum.each(subs, fn
+          {pid, :plain} -> send(pid, {:claude, frame})
+          {pid, :tagged} -> send(pid, {:claude, nil, frame})
+        end)
+
         {:stop, :normal, subs}
       end
     end
@@ -690,8 +737,9 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
       def handle_call({:send_async, _prompt, caller, _timeout}, _from, test) do
         ref = make_ref()
-        result = %ClaudeWrapper.Result{result: "ok", session_id: "hanging-session"}
-        send(caller, {:claude, {:result, result}})
+        line = %{"type" => "result", "result" => "ok", "session_id" => "hanging-session"}
+        result = ClaudeWrapper.Result.from_json(line)
+        send(caller, {:claude, ref, {:result, result}})
         send(caller, {:duplex_turn, ref, {:ok, result}})
         {:reply, {:ok, ref}, test}
       end
