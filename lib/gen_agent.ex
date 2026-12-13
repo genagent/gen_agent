@@ -271,6 +271,7 @@ defmodule GenAgent do
     * `poll/3` -- check on a previously-issued `tell/3`.
     * `notify/2` -- push an external event into `c:handle_event/2`.
     * `notify_ack/3` -- acknowledge in-memory notification admission.
+    * `deliver/3` -- supply information without starting a turn.
     * `interrupt/1` -- cancel an in-flight turn.
     * `interrupt_request/3` -- acknowledge cancellation for a matching request ref.
     * `cancel_request/3` -- remove a queued tell by its request ref.
@@ -297,8 +298,9 @@ defmodule GenAgent do
     * `[:gen_agent, :input, :rejected]`
     * `[:gen_agent, :halted]`
     * `[:gen_agent, :terminated]`
+    * `[:gen_agent, :input, :delivered | :delivery_failed]`
 
-  Use the content-free turn events for metrics. The input, halted and
+  Use the content-free turn and delivery events for metrics. The input rejection, halted and
   terminated events can include raw reasons and agent state.
   See `GenAgent.Telemetry` for measurements, units, correlation, and
   ordering.
@@ -1105,6 +1107,53 @@ defmodule GenAgent do
   @spec notify_ack(name(), term(), timeout()) :: :ok | {:error, term()}
   def notify_ack(name, event, timeout \\ @default_call_timeout) do
     call(name, {:notify_ack, event}, timeout)
+  end
+
+  @doc """
+  Supply information without starting a turn or queuing a request.
+
+  During processing, both modes request `:join`. Treat joined input as
+  information. The model may ignore an instruction, and without another
+  tool call it may see the information only on the next turn. Queue an
+  instruction with `tell/3` or replace the turn with `interrupt/1` then `tell/3`.
+
+  When idle, the default `mode: :join` returns `{:error, :idle}`.
+  `mode: :context` supplies context only. The state when the agent handles
+  the call decides races with completion. Core never replays delivery.
+  `from:` optionally labels the source for the adapter.
+
+  Returns `{:ok, receipt}` (which may include `:joined_running_turn`) or
+  the adapter's error. Missing callbacks and unsupported sessions return
+  `{:error, :unsupported}`. See `GenAgent.Backend.supports?/2`.
+  Other errors include `:not_found`, `:halted`, `:invalid_text` (empty or
+  non-binary), `:invalid_mode`, `:invalid_from` and `{:deliver_failed, reason}`
+  for a failed callback, including a two-second callback timeout.
+
+  `:timeout` sets the call timeout in milliseconds (default `:infinity`).
+  As with `tell/3`, a call timeout exits the caller and does not cancel delivery.
+  """
+  @spec deliver(name(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def deliver(name, text, opts \\ []) do
+    mode = Keyword.get(opts, :mode, :join)
+    source = Keyword.get(opts, :from)
+
+    cond do
+      not is_binary(text) or text == "" ->
+        {:error, :invalid_text}
+
+      mode not in [:join, :context] ->
+        {:error, :invalid_mode}
+
+      not (is_nil(source) or is_binary(source)) ->
+        {:error, :invalid_from}
+
+      true ->
+        call(
+          name,
+          {:deliver, text, mode, source},
+          Keyword.get(opts, :timeout, @default_call_timeout)
+        )
+    end
   end
 
   @doc """

@@ -12,9 +12,9 @@ defmodule GenAgent.Backend do
   The state machine owns backend lifecycle. It calls `start_session/1`
   once when the agent boots, `prompt/2` (or optional `prompt/3`) on each turn, and
   `terminate_session/1` from its termination callback. These three callbacks
-  are required; `prompt/3`, `checkpoint_session/2`, `update_session/2`,
-  `resume_session/2`, `reset_session/1`, `options_schema/0`, and
-  `check_options/1` are optional.
+  are required. `prompt/3`, `checkpoint_session/2`, `update_session/2`,
+  `resume_session/2`, `reset_session/1`, `options_schema/0`,
+  `deliver/3`, and `check_options/1` are optional.
 
   ## Describing options
 
@@ -270,7 +270,25 @@ defmodule GenAgent.Backend do
   """
   @callback check_options(opts :: keyword()) :: :ok | {:error, term()}
 
+  @doc """
+  Supply information without starting a turn. Optional.
+
+  The agent process initiates this call synchronously in a bounded worker,
+  separate from the prompt task. While processing, it passes the session
+  from the start of the turn, even after a checkpoint. Return quickly,
+  never wait for the turn, and do not rely on an updated session.
+
+  `:mode` is `:join` during a turn or `:context` for idle context only.
+  `:from` is a provenance label or `nil`. The adapter decides how to
+  present it. Include `joined_running_turn: boolean` in the receipt when
+  known. Return `{:error, :unsupported}` for incompatible sessions.
+  See `GenAgent.deliver/3` for timing and instruction handling.
+  """
+  @callback deliver(session(), text :: String.t(), opts :: keyword()) ::
+              {:ok, receipt :: map()} | {:error, term()}
+
   @optional_callbacks [
+    deliver: 3,
     check_options: 1,
     options_schema: 0,
     prompt: 3,
@@ -279,6 +297,15 @@ defmodule GenAgent.Backend do
     update_session: 2,
     reset_session: 1
   ]
+
+  @doc """
+  Check whether a backend exports `c:deliver/3` without starting a session.
+  Individual sessions can still return `{:error, :unsupported}`.
+  """
+  @spec supports?(module(), :deliver) :: boolean()
+  def supports?(backend, :deliver) do
+    Code.ensure_loaded?(backend) and function_exported?(backend, :deliver, 3)
+  end
 
   @doc """
   Return the options schema of `backend`, or `nil` if it has none.
