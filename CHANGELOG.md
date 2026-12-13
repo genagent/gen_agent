@@ -13,6 +13,20 @@
 * **core:** add `GenAgent.Client.notify/2` for best-effort notification to a captured local PID, rejecting an already dead PID without Registry lookup or replacement delivery.
 * **core:** add the optional `options_schema/0` callback to `GenAgent.Backend` so backends can describe their options, with `GenAgent.Backend.options_schema/1` and `GenAgent.Backend.validate_options/2` to read the schema and check options without starting a session. The optional `check_options/1` callback lets a backend share its own checks with `start_session/1`, and descriptors can mark options `nullable` or `sensitive`.
 
+## [0.15.0](https://github.com/genagent/gen_agent/compare/v0.14.0...v0.15.0) (2026-12-13)
+
+
+### Features
+
+* **core:** deliver information to a running turn or idle session ([a889fe5](https://github.com/genagent/gen_agent/commit/a889fe5d14b80f6b5ebcbe4d9dc41e59ec48075d)), closes [#615](https://github.com/genagent/gen_agent/issues/615)
+
+
+### Bug Fixes
+
+* **core:** bound delivery delays and reply to callers on shutdown ([89f4fa7](https://github.com/genagent/gen_agent/commit/89f4fa73b8339f69cea200f073d2fa643f172adb)), closes [#615](https://github.com/genagent/gen_agent/issues/615)
+* **core:** keep turns responsive during asynchronous input delivery ([f30cf29](https://github.com/genagent/gen_agent/commit/f30cf2930314ce30db5344817c9cc76589979e2d)), closes [#615](https://github.com/genagent/gen_agent/issues/615)
+* **core:** report the dispatched delivery mode and state when shutdown replies apply ([46dcc5e](https://github.com/genagent/gen_agent/commit/46dcc5e37cbc584539a50a8249893ed6dd722895))
+
 ## [0.14.0](https://github.com/genagent/gen_agent/compare/v0.13.0...v0.14.0) (2026-12-09)
 
 

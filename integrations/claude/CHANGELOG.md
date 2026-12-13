@@ -33,6 +33,21 @@ Changes:
 * Fix `nil` list options, map `:env` and atom variable names raising on every turn.
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.9.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.8.0...gen_agent_claude-v0.9.0) (2026-12-13)
+
+
+### Features
+
+* **claude:** deliver input to a running duplex session ([c090ecc](https://github.com/genagent/gen_agent/commit/c090eccbf4bc3c12708496e5e046a688fb6b3171))
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.15 ([a879d77](https://github.com/genagent/gen_agent/commit/a879d7735567ae71a4ec91e1a30f7ade38ed2665))
+* **claude:** address duplex review findings ([787a96c](https://github.com/genagent/gen_agent/commit/787a96c6e6f61a1bf5ccccf1da4676c4a30fa5a4))
+* **claude:** harden delivered text and the duplex fixture ([7731b26](https://github.com/genagent/gen_agent/commit/7731b269554a032bcb59f1f1972993538713a1af))
+* **claude:** select duplex frames by turn ref instead of draining ([b3cf0b5](https://github.com/genagent/gen_agent/commit/b3cf0b5adb5840db9af0b6b4326e696c4b87b79a))
+
 ## [0.8.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.7.1...gen_agent_claude-v0.8.0) (2026-12-13)
 
 
