@@ -41,6 +41,16 @@ defmodule GenAgent.DeliverTest do
       {:ok, stream, %{session | id: "finished"}}
     end
 
+    def prompt(session, "chain", %{checkpoint: checkpoint}) do
+      send(session.observer, {:before_checkpoint, self()})
+
+      receive do
+        :release -> :ok = checkpoint.("new-id")
+      end
+
+      prompt(session, "chain")
+    end
+
     def prompt(session, text, _), do: prompt(session, text)
 
     @impl true
@@ -98,9 +108,11 @@ defmodule GenAgent.DeliverTest do
     def init_agent(opts), do: {:ok, Keyword.take(opts, [:observer]), opts[:observer]}
 
     @impl true
+    def handle_response(_ref, %{text: "chain"}, state), do: {:prompt, "chained", state}
     def handle_response(_ref, _response, state), do: {:noreply, state}
 
     @impl true
+    def handle_event(:generate, state), do: {:prompt, "generated", state}
     def handle_event(:halt, state), do: {:halt, state}
 
     def handle_event(event, state) do
@@ -157,6 +169,67 @@ defmodule GenAgent.DeliverTest do
     end
   end
 
+  test "stop replies and emits one failure per active and queued delivery" do
+    name = start_agent()
+    observe_delivery(name)
+    {active, _} = gate(name)
+    queued = submit(name, "waiting")
+    assert %{state: :idle} = GenAgent.status(name)
+    assert :ok = GenAgent.stop(name)
+
+    for {request, bytes} <- [{active, 4}, {queued, 7}] do
+      assert {:reply, {:error, {:agent_terminated, :shutdown}}} =
+               :gen_statem.receive_response(request, 500)
+
+      assert_receive {[:gen_agent, :input, :delivery_failed], %{bytes: ^bytes},
+                      %{agent: ^name, outcome: :error}}
+    end
+
+    refute_received {[:gen_agent, :input, _], _, _}
+    refute_received {:delivery, _, "waiting", _, _}
+  end
+
+  test "kill during delivery closes the session updated after the worker started" do
+    name = start_agent()
+    assert {:ok, ref} = GenAgent.tell_with_completion(name, "chain")
+    assert_receive {:before_checkpoint, task}
+    gate(name)
+    send(task, :release)
+    assert_receive {:gen_agent, :completion, ^name, ^ref, {:ok, _}}
+    Process.exit(GenAgent.whereis(name), :kill)
+    assert_receive {:terminated, "new-id"}
+  end
+
+  test "a waiting self-chain closes admission but earlier deliveries still drain" do
+    name = start_agent()
+    observe_delivery(name)
+    assert {:ok, ref} = GenAgent.tell_with_completion(name, "chain")
+    assert_receive {:before_checkpoint, task}
+    {_, worker} = gate(name)
+    earlier = submit(name, "earlier")
+    assert %{state: :processing} = GenAgent.status(name)
+    send(task, :release)
+    assert_receive {:gen_agent, :completion, ^name, ^ref, {:ok, _}}
+    assert %{self_chain_pending: true} = GenAgent.status(name)
+    assert {:error, :deliver_busy} = GenAgent.deliver(name, "later", mode: :context)
+    send(worker, :release)
+    assert {:reply, {:ok, _}} = :gen_statem.receive_response(earlier, 500)
+    assert_receive {:delivery, "new-id", "earlier", [mode: :context, from: nil], _}
+    assert_receive {[:gen_agent, :input, :delivered], %{bytes: 7}, %{mode: :join}}
+    assert_receive {:prompt, "chained"}
+  end
+
+  test "overflow during a turn reports join even for a context request" do
+    name = start_agent()
+    observe_delivery(name)
+    assert {:ok, _} = GenAgent.tell(name, "hold")
+    assert_receive {:waiting, _}
+    gate(name)
+    for _ <- 1..16, do: submit(name, "waiting")
+    assert {:error, :deliver_busy} = GenAgent.deliver(name, "later", mode: :context)
+    assert_receive {[:gen_agent, :input, :delivery_failed], _, %{mode: :join}}
+  end
+
   test "one worker and sixteen FIFO slots, with immediate overflow" do
     name = start_agent()
     {first, worker} = gate(name)
@@ -178,21 +251,96 @@ defmodule GenAgent.DeliverTest do
     refute_received {:delivery, _, "overflow", _, _}
   end
 
-  test "dead queued callers are dropped before dispatch" do
+  test "dead queued callers free all sixteen slots before the active delivery finishes" do
     name = start_agent()
     {_, worker} = gate(name)
 
     {pid, ref} =
       spawn_monitor(fn ->
-        submit(name, "abandoned")
+        for _ <- 1..16, do: submit(name, "abandoned")
         GenAgent.status(name)
       end)
 
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
-    last = submit(name, "last")
+
+    GenAgent.TestPollingAssertions.wait_until(fn ->
+      {_, data} = :sys.get_state(GenAgent.whereis(name))
+      data.delivery_queue == []
+    end)
+
+    replacements = for _ <- 1..16, do: submit(name, "replacement")
+    assert %{state: :idle} = GenAgent.status(name)
     send(worker, :release)
-    assert {:reply, {:ok, _}} = :gen_statem.receive_response(last, 500)
+
+    for request <- replacements do
+      assert {:reply, {:ok, _}} = :gen_statem.receive_response(request, 500)
+    end
+
     refute_received {:delivery, _, "abandoned", _, _}
+  end
+
+  test "continuous delivery attempts cannot extend a prompt's wait" do
+    name = start_agent()
+    for _ <- 1..4, do: submit(name, "gate")
+    assert {:ok, ref} = GenAgent.tell_with_completion(name, "work")
+
+    for _ <- 1..4 do
+      assert_receive {:delivery, _, "gate", _, worker}
+
+      for _ <- 1..5 do
+        assert {:error, :deliver_busy} =
+                 GenAgent.deliver(name, "more", mode: :context, timeout: 500)
+      end
+
+      send(worker, :release)
+    end
+
+    assert_receive {:gen_agent, :completion, ^name, ^ref, {:ok, _}}
+    refute_received {:delivery, _, "more", _, _}
+  end
+
+  test "a prompt delayed only by delivery uses neither pending limit" do
+    name =
+      start_agent(Backend,
+        max_pending_prompts: 1,
+        max_pending_prompt_bytes: :erlang.external_size("x")
+      )
+
+    {_, worker} = gate(name)
+    assert {:ok, _} = GenAgent.tell(name, "larger than the byte limit")
+    assert {:error, {:overloaded, %{limit: :bytes, pending_bytes: 0}}} = GenAgent.tell(name, "xx")
+    assert {:ok, _} = GenAgent.tell(name, "x")
+    assert {:error, {:overloaded, %{limit: :count, pending_count: 1}}} = GenAgent.tell(name, "x")
+    send(worker, :release)
+    assert_receive {:prompt, "larger than the byte limit"}
+    assert_receive {:prompt, "x"}
+  end
+
+  test "zero pending limits allow one idle prompt but none during a turn" do
+    name = start_agent(Backend, max_pending_prompts: 0, max_pending_prompt_bytes: 0)
+    {_, worker} = gate(name)
+    assert {:ok, ref} = GenAgent.tell(name, "cancel")
+    assert {:ok, :cancelled} = GenAgent.cancel_request(name, ref)
+    assert :ok = GenAgent.notify_ack(name, :generate)
+    assert {:error, {:overloaded, _}} = GenAgent.tell(name, "extra")
+    send(worker, :release)
+    assert_receive {:prompt, "generated"}
+    GenAgent.TestPollingAssertions.wait_until(fn -> GenAgent.status(name).state == :idle end)
+    assert {:ok, _} = GenAgent.tell(name, "hold")
+    assert_receive {:waiting, _}
+    gate(name)
+    assert {:error, {:overloaded, _}} = GenAgent.tell(name, "extra")
+  end
+
+  test "a live caller catching its timeout still has a queued delivery" do
+    name = start_agent()
+    {_, worker} = gate(name)
+
+    assert {:timeout, _} =
+             catch_exit(GenAgent.deliver(name, "queued", mode: :context, timeout: 10))
+
+    send(worker, :release)
+    assert_receive {:delivery, _, "queued", _, _}
   end
 
   test "idle context drains in order before the next prompt" do
@@ -404,8 +552,7 @@ defmodule GenAgent.DeliverTest do
     assert {:ok, _} = GenAgent.ask(name, "still here")
   end
 
-  test "delivery telemetry includes only bounded outcomes and content-free metadata" do
-    name = start_agent()
+  defp observe_delivery(name) do
     parent = self()
     events = for event <- [:delivered, :delivery_failed], do: [:gen_agent, :input, event]
 
@@ -420,6 +567,11 @@ defmodule GenAgent.DeliverTest do
       )
 
     on_exit(fn -> :telemetry.detach(name) end)
+  end
+
+  test "delivery telemetry includes only bounded outcomes and content-free metadata" do
+    name = start_agent()
+    observe_delivery(name)
     assert {:ok, _} = GenAgent.deliver(name, "é", mode: :context, from: "private")
     assert_receive {[:gen_agent, :input, :delivered], measurements, metadata}
     assert measurements == %{bytes: 2}
