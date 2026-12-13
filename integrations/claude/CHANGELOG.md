@@ -33,6 +33,20 @@ Changes:
 * Fix `nil` list options, map `:env` and atom variable names raising on every turn.
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.8.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.7.1...gen_agent_claude-v0.8.0) (2026-12-13)
+
+
+### Features
+
+* **claude:** opt-in duplex mode over ClaudeWrapper.DuplexSession ([2b66069](https://github.com/genagent/gen_agent/commit/2b66069c25185ddb15188643d250b119e9e4f2fe))
+
+
+### Bug Fixes
+
+* **claude:** address duplex review findings ([b01dff5](https://github.com/genagent/gen_agent/commit/b01dff5e2785f442f541b6b189b2057e5413192e))
+* **claude:** fresh duplex start options and drop earlier turns' frames ([b0b7dcb](https://github.com/genagent/gen_agent/commit/b0b7dcb85f3dd49d0fca351c87552e8cf1b4ed01))
+* **claude:** settle duplex races in the holder ([2c8f046](https://github.com/genagent/gen_agent/commit/2c8f0462821f1927a39583729df099959b157bed))
+
 ## [0.7.1](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.7.0...gen_agent_claude-v0.7.1) (2026-12-09)
 
 
