@@ -14,6 +14,17 @@
 # acknowledged but never ends it; "late-init" writes its init 0.3 s after
 # reading the prompt, then behaves like "slow"; "die" exits mid-turn; anything
 # else replies "pid=<pid> turn=<n>".
+#
+# Input with "shouldQuery":false (DuplexSession.inject/3) never starts a turn.
+# It is recorded in $GEN_AGENT_DUPLEX_DIR/injected.<pid>. During a pending
+# turn it joins that turn: the turn's result lists its uuid after the turn's
+# own in "user_message_uuids", as Claude Code does. When idle it is
+# acknowledged as Claude Code does, with an init and a zero-turn result
+# naming its uuid; with $GEN_AGENT_DUPLEX_HOLD_ACK set, that acknowledgement
+# is held until the next prompt is read and written before that prompt's
+# output.
+#
+# With $GEN_AGENT_DUPLEX_VERSION set, init reports it as claude_code_version.
 set -u
 
 dir=${GEN_AGENT_DUPLEX_DIR:?}
@@ -36,14 +47,46 @@ if [ -n "$fork" ]; then session=forked-session; fi
 
 turn=0
 pending=
+# The current prompt's uuid, the joined uuids (as `,"uuid"` items) and a held
+# idle acknowledgement's uuid.
+turn_uuid=
+joined=
+held=
+hold_ack=${GEN_AGENT_DUPLEX_HOLD_ACK:-}
+
+uuid_of() {
+  printf '%s' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'
+}
+
+acknowledge() {
+  init
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"","num_turns":0,"session_id":"%s","user_message_uuid":"%s"}\n' \
+    "$session" "$1"
+}
+
+interrupted() {
+  if [ -n "$joined" ]; then
+    printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"interrupted","session_id":"%s","num_turns":1,"user_message_uuids":["%s"%s]}\n' \
+      "$session" "$turn_uuid" "$joined"
+  else
+    result error_during_execution true interrupted
+  fi
+}
 
 result() {
   printf '{"type":"result","subtype":"%s","is_error":%s,"result":"%s","session_id":"%s","num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"output_tokens":2}}\n' \
     "$1" "$2" "$3" "$session"
 }
 
+version=${GEN_AGENT_DUPLEX_VERSION:-}
+
 init() {
-  printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model"}\n' "$session"
+  if [ -n "$version" ]; then
+    printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model","claude_code_version":"%s"}\n' \
+      "$session" "$version"
+  else
+    printf '{"type":"system","subtype":"init","session_id":"%s","model":"fixture-model"}\n' "$session"
+  fi
 }
 
 waiting() {
@@ -58,13 +101,32 @@ while IFS= read -r line; do
 
       if [ -n "$pending" ]; then
         sleep 0.5
-        result error_during_execution true interrupted
+        interrupted
         pending=
+        joined=
+      fi
+      ;;
+    *'"shouldQuery":false'*)
+      printf '%s\n' "$line" >> "$dir/injected.$$"
+      uuid=$(uuid_of "$line")
+
+      if [ -n "$pending" ]; then
+        joined="$joined,\"$uuid\""
+      elif [ -n "$hold_ack" ]; then
+        held=$uuid
+      else
+        acknowledge "$uuid"
       fi
       ;;
     *'"type":"user"'*)
       turn=$((turn + 1))
+      turn_uuid=$(uuid_of "$line")
       printf '%s\n' "$line" >> "$dir/received.$$"
+
+      if [ -n "$held" ]; then
+        acknowledge "$held"
+        held=
+      fi
 
       if [ "$resume" = "missing-session" ]; then
         printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"%s","errors":["No conversation found with session ID: %s"]}\n' \

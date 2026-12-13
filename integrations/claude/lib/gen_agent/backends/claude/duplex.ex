@@ -57,6 +57,18 @@ defmodule GenAgent.Backends.Claude.Duplex do
   end
 
   @doc false
+  # The live duplex process, without starting one: `{:ok, pid}`, or
+  # `{:error, :no_active_session}` when there is none (or the holder is gone),
+  # or `{:error, :timeout}` when the holder does not answer within `timeout`
+  # (it can be busy closing a process).
+  def current(holder, timeout) do
+    GenServer.call(holder, :current, timeout)
+  catch
+    :exit, {:timeout, _call} -> {:error, :timeout}
+    :exit, _reason -> {:error, :no_active_session}
+  end
+
+  @doc false
   # Marks `pid` as refusing prompts while an interrupted turn settles. Only the
   # first mark for a pid counts.
   def busy(holder, pid) do
@@ -126,6 +138,16 @@ defmodule GenAgent.Backends.Claude.Duplex do
       end
     end
   end
+
+  # Never waits on a dead process's last frames (settle_dead/1 can): a process
+  # that is not alive has nothing to deliver to.
+  def handle_call(:current, _from, %{pid: pid} = state) when is_pid(pid) do
+    if Process.alive?(pid),
+      do: {:reply, {:ok, pid}, state},
+      else: {:reply, {:error, :no_active_session}, state}
+  end
+
+  def handle_call(:current, _from, state), do: {:reply, {:error, :no_active_session}, state}
 
   def handle_call({:busy, pid}, _from, %{pid: pid, busy: nil} = state) when is_pid(pid),
     do: {:reply, :ok, %{state | busy: {pid, now()}}}

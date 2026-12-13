@@ -429,7 +429,7 @@ default. They burn real tokens -- keep them cheap.
 
 ## Core compatibility
 
-The Hex dependency supports GenAgent core 0.6.x through 0.14.x. Source
+The Hex dependency supports GenAgent core 0.6.x through 0.15.x. Source
 checkouts continue to use the local core path.
 
 
