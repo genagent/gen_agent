@@ -161,11 +161,13 @@ defmodule GenAgent.Backends.Claude.Duplex do
   end
 
   # The holder subscribes only to its current process, so every frame is that
-  # process's. A result ends the interrupted turn a busy mark waits on.
+  # process's. A result ends the interrupted turn a busy mark waits on; an
+  # unsolicited result (a turn the CLI started on its own) leaves that turn
+  # pending, so it keeps the mark.
   defp record(state, frame) do
     state =
       case frame do
-        {tag, %Result{}} when tag in [:result, :unsolicited_result] -> %{state | busy: nil}
+        {:result, %Result{}} -> %{state | busy: nil}
         _frame -> state
       end
 

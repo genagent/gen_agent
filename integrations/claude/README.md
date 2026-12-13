@@ -32,9 +32,9 @@ def deps do
 end
 ```
 
-This adapter supports `claude_wrapper` 0.20.x through 0.23.x. If your app
-reads local session history directly, add `{:claude_wrapper, "~> 0.23.0"}`
-alongside the adapter to use the session file listing and offset fixes.
+This adapter supports `claude_wrapper` 0.24.x. If your app reads local
+session history directly, add `{:claude_wrapper, "~> 0.24.0"}` alongside
+the adapter so both use the same wrapper version.
 If upgrading, allow the new adapter version in `mix.exs` and run
 `mix deps.update gen_agent_claude claude_wrapper` to update both together.
 The adapter does not index transcripts.

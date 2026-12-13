@@ -40,6 +40,7 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
 
     def handle_call({:send_async, _prompt, caller, _timeout}, _from, %{busy: busy} = state)
         when busy > 0 do
+      report_queued_frames(state, caller)
       earlier = %{"type" => "assistant", "message" => %{"content" => [stale_text()]}}
       send(caller, {:claude, make_ref(), {:assistant, earlier}})
       error = %ClaudeWrapper.Error{kind: :turn_in_flight, message: "busy"}
@@ -47,6 +48,7 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
     end
 
     def handle_call({:send_async, _prompt, caller, _timeout}, _from, state) do
+      report_queued_frames(state, caller)
       ref = make_ref()
 
       case state.script.send do
@@ -84,6 +86,16 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
     end
 
     def stale_text, do: %{"type" => "text", "text" => "STALE"}
+
+    # With `busy:`, reports how many tagged frames wait in the caller's mailbox
+    # when each send arrives.
+    defp report_queued_frames(%{script: %{busy: _}} = state, caller) do
+      {:messages, messages} = Process.info(caller, :messages)
+      queued = Enum.count(messages, &match?({:claude, _turn, _frame}, &1))
+      send(state.script.test, {:queued_frames, queued})
+    end
+
+    defp report_queued_frames(_state, _caller), do: :ok
   end
 
   defp session(start_fn) do
@@ -216,6 +228,18 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
       assert %GenAgent.Event{kind: :result, data: %{text: "done"}} = List.last(events)
       refute inspect(events) =~ "STALE"
       refute_received {:claude, _turn, _frame}
+      refute_received {:duplex_turn, _ref, _outcome}
+    end
+
+    test "successive turns leave neither frames nor replies queued" do
+      session = scripted(%{send: {:output, [{:result, result("done")}], {:ok, result("done")}}})
+
+      for _turn <- 1..3 do
+        assert %GenAgent.Event{kind: :result} = session |> events() |> List.last()
+      end
+
+      refute_received {:claude, _turn, _frame}
+      refute_received {:duplex_turn, _ref, _outcome}
     end
 
     test "an earlier turn's frames sent while the session is busy are dropped" do
@@ -227,6 +251,9 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
 
       refute inspect(events) =~ "STALE"
       refute_received {:claude, _turn, _frame}
+
+      # Each send found the frames sent with the refusals before it dropped.
+      for _send <- 1..3, do: assert_received({:queued_frames, 0})
     end
 
     test "the result event carries the CLI's result line" do
@@ -309,6 +336,35 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
       assert :ok = Duplex.busy(holder, stranger)
       assert :sys.get_state(holder).busy == nil
       assert {:ok, ^pid, :reused} = Duplex.checkout(holder, nil, fn _id, _recorded? -> [] end)
+    end
+
+    test "an unsolicited result does not keep a stuck process, but its id is recorded" do
+      script = %{send: {:output, [], :none}, test: self()}
+      {:ok, holder} = Duplex.start(self(), fn _opts -> GenServer.start(FakeSession, script) end)
+      on_exit(fn -> Duplex.stop(holder) end)
+      build = fn _id, _recorded? -> [] end
+
+      assert {:ok, pid, {:started, nil}} = Duplex.checkout(holder, nil, build)
+      assert :ok = Duplex.busy(holder, pid)
+
+      # Busy for longer than the settle window.
+      :sys.replace_state(holder, fn state ->
+        %{state | busy: {pid, System.monotonic_time(:millisecond) - Duplex.settle_ms() - 1}}
+      end)
+
+      # A turn the CLI started on its own; the interrupted turn is still pending.
+      unsolicited = ClaudeWrapper.Result.from_json(%{"session_id" => "unsolicited-id"})
+      send(holder, {:claude, {:unsolicited_result, unsolicited}})
+
+      assert {:ok, new_pid, {:started, "unsolicited-id"}} = Duplex.checkout(holder, nil, build)
+      assert new_pid != pid
+      refute Process.alive?(pid)
+
+      # The interrupted turn's own result does clear the mark.
+      assert :ok = Duplex.busy(holder, new_pid)
+      send(holder, {:claude, {:result, unsolicited}})
+      assert :sys.get_state(holder).busy == nil
+      assert {:ok, ^new_pid, :reused} = Duplex.checkout(holder, nil, build)
     end
 
     test "stops when its agent exits, closing the process" do
