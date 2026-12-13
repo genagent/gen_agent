@@ -239,9 +239,10 @@ defmodule GenAgent.Backend do
   Tear down a session.
 
   Called from the agent's termination callback on shutdown and crashes
-  that run that callback. Abrupt exits such as `:kill` bypass it. Backends
-  should release any resources held by the session here and make cleanup
-  idempotent.
+  that run that callback. Abrupt exits such as `:kill` bypass it. During
+  delivery an independent monitor also calls this function if the agent
+  dies before completing cleanup. Release session resources here and make
+  cleanup idempotent.
   """
   @callback terminate_session(session()) :: :ok
 
@@ -273,8 +274,9 @@ defmodule GenAgent.Backend do
   @doc """
   Supply information without starting a turn. Optional.
 
-  The agent process initiates this call synchronously in a bounded worker,
-  separate from the prompt task. While processing, it passes the session
+  The agent starts a linked worker on its task supervisor, which needs
+  a free slot alongside the prompt task. The agent continues processing
+  events while the worker runs. During a turn it passes the session
   from the start of the turn, even after a checkpoint. Return quickly,
   never wait for the turn, and do not rely on an updated session.
 
@@ -282,7 +284,9 @@ defmodule GenAgent.Backend do
   `:from` is a provenance label or `nil`. The adapter decides how to
   present it. Include `joined_running_turn: boolean` in the receipt when
   known. Return `{:error, :unsupported}` for incompatible sessions.
-  See `GenAgent.deliver/3` for timing and instruction handling.
+  The worker is killed after two seconds. A timeout leaves the outcome
+  unknown because a session process can still act on a message it received.
+  See `GenAgent.deliver/3` for ordering and instruction handling.
   """
   @callback deliver(session(), text :: String.t(), opts :: keyword()) ::
               {:ok, receipt :: map()} | {:error, term()}

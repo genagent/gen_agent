@@ -1110,7 +1110,7 @@ defmodule GenAgent do
   end
 
   @doc """
-  Supply information without starting a turn or queuing a request.
+  Supply information without starting or queuing a turn.
 
   During processing, both modes request `:join`. Treat joined input as
   information. The model may ignore an instruction, and without another
@@ -1118,19 +1118,36 @@ defmodule GenAgent do
   instruction with `tell/3` or replace the turn with `interrupt/1` then `tell/3`.
 
   When idle, the default `mode: :join` returns `{:error, :idle}`.
-  `mode: :context` supplies context only. The state when the agent handles
-  the call decides races with completion. Core never replays delivery.
-  `from:` optionally labels the source for the adapter.
+  `mode: :context` supplies context only. `from:` optionally labels the
+  source for the adapter. Core never replays delivery.
+
+  One delivery runs at a time. Up to 16 more can wait in arrival order.
+  Further calls return `{:error, :deliver_busy}`. The agent drops queued
+  calls from dead callers and checks the state again before dispatch.
+  A queued `:join` returns `{:error, :idle}` if the turn has finished.
+
+  New turns wait for active and queued deliveries to finish or time out,
+  so idle context accepted before a prompt reaches the backend first.
+  Stream events, completion, interruption and the turn watchdog continue
+  while delivery runs. Each delivery needs a free task supervisor slot in
+  addition to any prompt task. A full supervisor returns
+  `{:error, {:deliver_failed, :task_supervisor_full}}`.
 
   Returns `{:ok, receipt}` (which may include `:joined_running_turn`) or
   the adapter's error. Missing callbacks and unsupported sessions return
   `{:error, :unsupported}`. See `GenAgent.Backend.supports?/2`.
   Other errors include `:not_found`, `:halted`, `:invalid_text` (empty or
   non-binary), `:invalid_mode`, `:invalid_from` and `{:deliver_failed, reason}`
-  for a failed callback, including a two-second callback timeout.
+  for a failed callback.
 
-  `:timeout` sets the call timeout in milliseconds (default `:infinity`).
-  As with `tell/3`, a call timeout exits the caller and does not cancel delivery.
+  Each worker has two seconds from dispatch. On
+  `{:error, {:deliver_failed, :timeout}}` the outcome is unknown. An
+  adapter may still deliver input it has received, even on a later turn.
+  Do not retry blindly.
+
+  `:timeout` sets the caller's wait in milliseconds (default `:infinity`),
+  including queue time. A call timeout exits the caller unless caught.
+  It does not cancel a running worker.
   """
   @spec deliver(name(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def deliver(name, text, opts \\ []) do
@@ -1242,8 +1259,8 @@ defmodule GenAgent do
   Reset an agent's backend conversation context without restarting the agent.
 
   The backend must implement `c:GenAgent.Backend.reset_session/1`. This
-  call is accepted only while the agent is idle; an active turn returns
-  `{:error, :busy}` so its session cannot be replaced under it. Callback state and queued prompts
+  call returns `{:error, :busy}` during a turn or delivery to protect
+  the active session. Callback state and queued prompts
   are preserved. A backend without the callback returns
   `{:error, :unsupported}`. Returns `{:error, :not_found}` if the agent
   is not registered. The default call timeout is `:infinity`.
@@ -1321,8 +1338,9 @@ defmodule GenAgent do
   recipients should monitor the agent to detect that uncertainty.
   Most callbacks run inside the agent process and can delay shutdown. If one
   exceeds the child spec's `:shutdown` timeout (default `5_000` ms), the
-  supervisor kills the agent and `terminate_agent/2` and backend
-  `terminate_session/1` cannot run. Configure `:shutdown` when starting an
+  supervisor kills the agent, bypassing its termination callback. During
+  delivery a separate monitor can still run `terminate_session/1`.
+  Configure `:shutdown` when starting an
   agent whose callbacks or cleanup can take longer. A blocked callback can
   also delay unrelated operations on the same supervisor during
   `stop/2`.

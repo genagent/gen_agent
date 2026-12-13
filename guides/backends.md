@@ -61,8 +61,16 @@ queue a turn with `GenAgent.tell/3` or call `GenAgent.interrupt/1` then
 `GenAgent.tell/3` to replace the running turn.
 
 Implement `c:GenAgent.Backend.deliver/3` only if the session can accept
-input independently of the prompt task. The agent waits up to two seconds
-for the callback, which receives the original session even after a checkpoint.
+input independently of the prompt task. A linked delivery worker needs
+one spare task supervisor slot. It receives the original session even
+after a checkpoint. The agent can still stream, complete or interrupt a turn.
+
+The agent runs one delivery at a time and queues up to 16 more in order.
+Further calls return `{:error, :deliver_busy}`. New turns wait for those
+deliveries, so earlier idle context reaches the backend before a prompt.
+Each worker has a two-second limit. On `{:error, {:deliver_failed, :timeout}}`
+the outcome is unknown. The adapter may still deliver the input, so avoid
+automatic retries.
 
 ### The event stream
 

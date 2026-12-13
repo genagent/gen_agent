@@ -19,6 +19,7 @@ defmodule GenAgent.Server do
   require Logger
 
   @delivery_timeout 2_000
+  @max_queued_deliveries 16
   @default_watchdog_ms :timer.minutes(10)
   @default_max_tell_results 100
   @default_max_tell_result_bytes 8_388_608
@@ -45,6 +46,8 @@ defmodule GenAgent.Server do
       :agent_module,
       :agent_state,
       :current_request,
+      :delivery,
+      :delivery_guard,
       :watchdog_ms,
       :max_tell_results,
       :max_tell_result_bytes,
@@ -54,6 +57,7 @@ defmodule GenAgent.Server do
       :max_pending_prompt_bytes,
       :max_pending_notifications,
       :max_pending_notification_bytes,
+      delivery_queue: [],
       halted: false,
       self_chain: nil,
       mailbox: :queue.new(),
@@ -248,12 +252,15 @@ defmodule GenAgent.Server do
       reply_to_pending_asks(data, reason)
     end
 
+    if data.delivery, do: cleanup_task(data.delivery)
+
     if data.current_request do
       cleanup_task(data.current_request)
     end
 
     safely_call(data.name, data.agent_module, :terminate_agent, [reason, data.agent_state])
     safely_call(data.name, data.backend, :terminate_session, [data.backend_session])
+    dismiss_guard(data.delivery_guard)
     emit_terminated(data.name, reason)
     :ok
   end
@@ -302,6 +309,9 @@ defmodule GenAgent.Server do
       | backend_session: :redacted,
         agent_state: :redacted,
         current_request: :redacted,
+        delivery: :redacted,
+        delivery_guard: :redacted,
+        delivery_queue: :redacted,
         mailbox: :redacted,
         pending_events: :redacted,
         tell_results: :redacted,
@@ -410,6 +420,11 @@ defmodule GenAgent.Server do
   # Internal: :process_next -- decide what to do on entry to :idle
   # ---------------------------------------------------------------------------
 
+  defp dispatch_event(:internal, :process_next, :idle, %Data{delivery: active})
+       when not is_nil(active) do
+    :keep_state_and_data
+  end
+
   defp dispatch_event(:internal, :process_next, :idle, %Data{halted: true}) do
     :keep_state_and_data
   end
@@ -460,16 +475,17 @@ defmodule GenAgent.Server do
   # ask -- synchronous prompt
   # ---------------------------------------------------------------------------
 
-  defp dispatch_event({:call, from}, {:ask, prompt}, :idle, %Data{halted: false} = data) do
+  defp dispatch_event(
+         {:call, from},
+         {:ask, prompt},
+         :idle,
+         %Data{halted: false, delivery: nil} = data
+       ) do
     request_ref = make_ref()
     try_dispatch(data, request_ref, {:ask, from}, prompt)
   end
 
-  defp dispatch_event({:call, from}, {:ask, prompt}, :idle, %Data{halted: true} = data) do
-    queue_ask(data, from, prompt)
-  end
-
-  defp dispatch_event({:call, from}, {:ask, prompt}, :processing, %Data{} = data) do
+  defp dispatch_event({:call, from}, {:ask, prompt}, _state, %Data{} = data) do
     queue_ask(data, from, prompt)
   end
 
@@ -477,7 +493,12 @@ defmodule GenAgent.Server do
   # tell -- async prompt, reply with ref immediately
   # ---------------------------------------------------------------------------
 
-  defp dispatch_event({:call, from}, {:tell, prompt}, :idle, %Data{halted: false} = data) do
+  defp dispatch_event(
+         {:call, from},
+         {:tell, prompt},
+         :idle,
+         %Data{halted: false, delivery: nil} = data
+       ) do
     request_ref = make_ref()
 
     case try_dispatch(data, request_ref, :tell, prompt) do
@@ -492,11 +513,7 @@ defmodule GenAgent.Server do
     end
   end
 
-  defp dispatch_event({:call, from}, {:tell, prompt}, :idle, %Data{halted: true} = data) do
-    queue_tell(data, from, prompt)
-  end
-
-  defp dispatch_event({:call, from}, {:tell, prompt}, :processing, %Data{} = data) do
+  defp dispatch_event({:call, from}, {:tell, prompt}, _state, %Data{} = data) do
     queue_tell(data, from, prompt)
   end
 
@@ -572,22 +589,51 @@ defmodule GenAgent.Server do
   # ---------------------------------------------------------------------------
 
   defp dispatch_event({:call, from}, {:deliver, text, mode, source}, state, data) do
-    mode = if state == :processing, do: :join, else: mode
-    result = deliver(data, text, mode, source)
+    request = %{from: from, text: text, mode: mode, source: source}
 
-    {event, outcome} =
-      case result do
-        {:ok, _} -> {:delivered, :ok}
-        {:error, _} -> {:delivery_failed, :error}
-      end
+    cond do
+      reason = delivery_rejection(data, mode) ->
+        reply_delivery(data, request, {:error, reason})
+        :keep_state_and_data
 
-    :telemetry.execute(
-      [:gen_agent, :input, event],
-      %{bytes: byte_size(text)},
-      %{agent: data.name, mode: mode, from_set: not is_nil(source), outcome: outcome}
-    )
+      is_nil(data.delivery) ->
+        start_delivery(data, state, request)
 
-    {:keep_state_and_data, [{:reply, from, result}]}
+      length(data.delivery_queue) >= @max_queued_deliveries ->
+        reply_delivery(data, request, {:error, :deliver_busy})
+        :keep_state_and_data
+
+      true ->
+        monitor = Process.monitor(elem(from, 0), tag: :delivery_caller_down)
+        {:keep_state, %{data | delivery_queue: data.delivery_queue ++ [{monitor, request}]}}
+    end
+  end
+
+  defp dispatch_event(:info, {:delivery_caller_down, ref, :process, _, _}, _, data) do
+    {:keep_state, %{data | delivery_queue: List.keydelete(data.delivery_queue, ref, 0)}}
+  end
+
+  defp dispatch_event(:info, {ref, result}, state, %Data{delivery: %{task_ref: ref}} = data) do
+    Process.demonitor(ref, [:flush])
+    finish_delivery(data, state, result)
+  end
+
+  defp dispatch_event(
+         :info,
+         {:DOWN, ref, :process, _, _},
+         state,
+         %Data{delivery: %{task_ref: ref}} = data
+       ) do
+    finish_delivery(data, state, {:error, {:deliver_failed, :exit}})
+  end
+
+  defp dispatch_event(:info, {:EXIT, pid, _}, _, %Data{delivery: %{task_pid: pid}}) do
+    :keep_state_and_data
+  end
+
+  defp dispatch_event({:timeout, :delivery}, :expire, state, data) do
+    cleanup_task(data.delivery)
+    finish_delivery(data, state, {:error, {:deliver_failed, :timeout}})
   end
 
   # ---------------------------------------------------------------------------
@@ -636,7 +682,7 @@ defmodule GenAgent.Server do
         session = checkpoint_session(data.backend, data.backend_session, session_id)
         current = %{current | checkpoint_id: session_id}
 
-        {:keep_state, %{data | backend_session: session, current_request: current},
+        {:keep_state, %{put_session(data, session) | current_request: current},
          [{:reply, from, :ok}]}
     end
   end
@@ -645,10 +691,10 @@ defmodule GenAgent.Server do
     {:keep_state_and_data, [{:reply, from, {:error, :not_current}}]}
   end
 
-  defp dispatch_event({:call, from}, :reset_session, :idle, %Data{} = data) do
+  defp dispatch_event({:call, from}, :reset_session, :idle, %Data{delivery: nil} = data) do
     case reset_backend_session(data) do
       {:ok, session} ->
-        {:keep_state, %{data | backend_session: session}, [{:reply, from, :ok}]}
+        {:keep_state, put_session(data, session), [{:reply, from, :ok}]}
 
       {:error, reason} ->
         {:keep_state_and_data, [{:reply, from, {:error, reason}}]}
@@ -1018,7 +1064,7 @@ defmodule GenAgent.Server do
 
   defp handle_task_result({:error, reason, new_session, new_agent_state}, current, data) do
     new_session = restore_checkpoint(data.backend, new_session, current)
-    data = %{data | backend_session: new_session, agent_state: new_agent_state}
+    data = %{put_session(data, new_session) | agent_state: new_agent_state}
     finish_error(data, current, current.checkpoint_error || reason)
   end
 
@@ -1134,7 +1180,14 @@ defmodule GenAgent.Server do
     {:keep_state_and_data, {:error, :halted}}
   end
 
-  defp admit_completion(%Data{halted: false} = data, :idle, ref, prompt, kind, stream_to) do
+  defp admit_completion(
+         %Data{halted: false, delivery: nil} = data,
+         :idle,
+         ref,
+         prompt,
+         kind,
+         stream_to
+       ) do
     data = put_stream_recipient(data, ref, stream_to)
     {try_dispatch(data, ref, kind, prompt), :ok}
   end
@@ -1329,7 +1382,7 @@ defmodule GenAgent.Server do
   defp notify_idle_prompt(data, prompt) do
     request_ref = make_ref()
 
-    if data.halted do
+    if data.halted or not is_nil(data.delivery) do
       case enqueue_prompt(data, request_ref, :event, prompt) do
         {:ok, queued} ->
           {{:keep_state, queued}, :ok}
@@ -2090,9 +2143,8 @@ defmodule GenAgent.Server do
     data = retire_task(data, current)
 
     data = %{
-      data
-      | backend_session: new_session,
-        agent_state: hooked_state,
+      put_session(data, new_session)
+      | agent_state: hooked_state,
         current_request: nil
     }
 
@@ -2122,43 +2174,62 @@ defmodule GenAgent.Server do
 
   defp decision_to_transition({:halt, state}), do: {:halt, state}
 
-  defp deliver(data, text, mode, source) do
+  defp delivery_rejection(data, mode) do
     cond do
-      data.halted ->
-        {:error, :halted}
-
-      not GenAgent.Backend.supports?(data.backend, :deliver) ->
-        {:error, :unsupported}
-
-      mode == :join and is_nil(data.current_request) ->
-        {:error, :idle}
-
-      true ->
-        session =
-          if data.current_request,
-            do: data.current_request.initial_session,
-            else: data.backend_session
-
-        run_delivery(data.task_supervisor, data.backend, session, text, mode: mode, from: source)
+      data.halted -> :halted
+      not GenAgent.Backend.supports?(data.backend, :deliver) -> :unsupported
+      mode == :join and is_nil(data.current_request) -> :idle
+      true -> nil
     end
   end
 
-  defp run_delivery(supervisor, backend, session, text, opts) do
-    task =
-      Task.Supervisor.async_nolink(supervisor, fn ->
-        invoke_delivery(backend, session, text, opts)
-      end)
+  defp start_delivery(data, state, request) do
+    guard = data.delivery_guard || watch_owner(data.name, data.backend, data.backend_session)
+    data = %{data | delivery_guard: guard}
 
-    case Task.yield(task, @delivery_timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> result
-      {:exit, _} -> {:error, {:deliver_failed, :exit}}
-      nil -> {:error, {:deliver_failed, :timeout}}
+    session =
+      if data.current_request,
+        do: data.current_request.initial_session,
+        else: data.backend_session
+
+    request = if state == :processing, do: %{request | mode: :join}, else: request
+
+    case delivery_task(data.task_supervisor, data.name, data.backend, session, request) do
+      {:ok, task} ->
+        # Register before invoking adapter code, which may itself trap exits.
+        send(guard, {:worker, task.pid})
+        send(task.pid, :begin_delivery)
+        active = %{task_pid: task.pid, task_ref: task.ref, request: request}
+
+        {:keep_state, %{data | delivery: active},
+         [{{:timeout, :delivery}, @delivery_timeout, :expire}]}
+
+      {:error, reason} ->
+        reply_delivery(data, request, {:error, {:deliver_failed, reason}})
+        next_delivery(data, state)
     end
+  end
+
+  defp delivery_task(supervisor, name, backend, session, request) do
+    {:ok,
+     Task.Supervisor.async(supervisor, fn ->
+       receive do
+         :begin_delivery -> :ok
+       end
+
+       invoke_delivery(name, backend, session, request.text,
+         mode: request.mode,
+         from: request.source
+       )
+     end)}
+  rescue
+    # Task.Supervisor.async raises RuntimeError on :max_children.
+    RuntimeError -> {:error, :task_supervisor_full}
   catch
-    kind, _ -> {:error, {:deliver_failed, kind}}
+    :exit, _ -> {:error, :task_supervisor_unavailable}
   end
 
-  defp invoke_delivery(backend, session, text, opts) do
+  defp invoke_delivery(name, backend, session, text, opts) do
     case backend.deliver(session, text, opts) do
       {:ok, receipt} = result when is_map(receipt) -> result
       {:error, _} = result -> result
@@ -2166,7 +2237,98 @@ defmodule GenAgent.Server do
     end
   catch
     kind, reason ->
-      {:error, {:deliver_failed, {kind, callback_failure_kind(reason)}}}
+      failure = callback_failure_kind(reason)
+
+      Logger.error(
+        "GenAgent #{inspect(name)} #{inspect(backend)}.deliver/3 failed " <>
+          "(#{kind}: #{inspect(failure)})\n" <> redacted_stacktrace(__STACKTRACE__)
+      )
+
+      {:error, {:deliver_failed, {kind, failure}}}
+  end
+
+  defp finish_delivery(data, state, result) do
+    reply_delivery(data, data.delivery.request, result)
+    data = retire_task(data, data.delivery)
+    next_delivery(%{data | delivery: nil}, state)
+  end
+
+  defp next_delivery(%Data{delivery_queue: []} = data, state) do
+    dismiss_guard(data.delivery_guard)
+    actions = [{{:timeout, :delivery}, :cancel}]
+    actions = if state == :idle, do: with_process_next(actions), else: actions
+    {:keep_state, %{data | delivery_guard: nil}, actions}
+  end
+
+  defp next_delivery(%Data{delivery_queue: [{monitor, request} | rest]} = data, state) do
+    data = %{data | delivery_queue: rest}
+    caller = elem(request.from, 0)
+    alive = Process.demonitor(monitor, [:flush, :info])
+
+    cond do
+      not alive or (node(caller) == node() and not Process.alive?(caller)) ->
+        next_delivery(data, state)
+
+      reason = delivery_rejection(data, request.mode) ->
+        reply_delivery(data, request, {:error, reason})
+        next_delivery(data, state)
+
+      true ->
+        start_delivery(data, state, request)
+    end
+  end
+
+  defp reply_delivery(data, request, result) do
+    {event, outcome} =
+      case result do
+        {:ok, _} -> {:delivered, :ok}
+        {:error, _} -> {:delivery_failed, :error}
+      end
+
+    :telemetry.execute(
+      [:gen_agent, :input, event],
+      %{bytes: byte_size(request.text)},
+      %{
+        agent: data.name,
+        mode: request.mode,
+        from_set: not is_nil(request.source),
+        outcome: outcome
+      }
+    )
+
+    :gen_statem.reply(request.from, result)
+  end
+
+  # A link kills the task on :kill, but the VM skips terminate/3. Keep one
+  # independent monitor for the delivery batch, with no input or agent state.
+  defp watch_owner(name, backend, session) do
+    owner = self()
+    spawn(fn -> await_cleanup(Process.monitor(owner), name, backend, session, nil) end)
+  end
+
+  defp await_cleanup(ref, name, backend, session, worker) do
+    receive do
+      :dismiss ->
+        :ok
+
+      {:worker, pid} ->
+        await_cleanup(ref, name, backend, session, pid)
+
+      {:session, updated} ->
+        await_cleanup(ref, name, backend, updated, worker)
+
+      {:DOWN, ^ref, :process, _, _} ->
+        if worker, do: Process.exit(worker, :kill)
+        safely_call(name, backend, :terminate_session, [session])
+    end
+  end
+
+  defp dismiss_guard(nil), do: :ok
+  defp dismiss_guard(pid), do: send(pid, :dismiss)
+
+  defp put_session(data, session) do
+    if data.delivery_guard, do: send(data.delivery_guard, {:session, session})
+    %{data | backend_session: session}
   end
 
   defp reset_backend_session(data) do
@@ -2184,7 +2346,7 @@ defmodule GenAgent.Server do
   defp clear_missing_session(data, %GenAgent.Backend.Error{kind: :session_not_found}) do
     case reset_backend_session(data) do
       {:ok, session} ->
-        %{data | backend_session: session}
+        put_session(data, session)
 
       failure ->
         Logger.warning(
