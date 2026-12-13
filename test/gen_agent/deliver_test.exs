@@ -1,6 +1,8 @@
 defmodule GenAgent.DeliverTest do
   use ExUnit.Case, async: true
 
+  @moduletag capture_log: true
+
   alias GenAgent.Backends.Mock
   alias GenAgent.Event
   alias GenAgent.Support.TestAgent
@@ -12,7 +14,10 @@ defmodule GenAgent.DeliverTest do
     def start_session(opts), do: {:ok, %{observer: opts[:observer], id: nil}}
 
     @impl true
-    def prompt(session, text), do: {:ok, [Event.new(:result, %{text: text})], session}
+    def prompt(session, text) do
+      send(session.observer, {:prompt, text})
+      {:ok, [Event.new(:result, %{text: text})], session}
+    end
 
     @impl true
     def prompt(session, "hold", %{checkpoint: checkpoint}) do
@@ -42,22 +47,48 @@ defmodule GenAgent.DeliverTest do
     def checkpoint_session(session, id), do: %{session | id: id}
 
     @impl true
+    def deliver(session, "gate", opts) do
+      # A backend can trap linked exits while talking to its provider.
+      Process.flag(:trap_exit, true)
+      send(session.observer, {:delivery, session.id, "gate", opts, self()})
+
+      receive do
+        :release -> {:ok, %{}}
+      end
+    end
+
     def deliver(session, text, opts) do
       send(session.observer, {:delivery, session.id, text, opts, self()})
 
       case text do
-        "unsupported" -> {:error, :unsupported}
-        "raise" -> raise "private"
-        "exit" -> exit({:private, text})
-        "kill" -> Process.exit(self(), :kill)
-        "slow" -> Process.sleep(:infinity)
-        "invalid" -> {:ok, "private"}
-        _ -> {:ok, %{joined_running_turn: opts[:mode] == :join}}
+        "unsupported" ->
+          {:error, :unsupported}
+
+        "raise" ->
+          raise "private"
+
+        "exit" ->
+          exit({:private, text})
+
+        "kill" ->
+          Process.exit(self(), :kill)
+
+        "slow" ->
+          Process.sleep(:infinity)
+
+        "invalid" ->
+          {:ok, "private"}
+
+        _ ->
+          {:ok, %{joined_running_turn: opts[:mode] == :join}}
       end
     end
 
     @impl true
-    def terminate_session(_session), do: :ok
+    def terminate_session(session) do
+      send(session.observer, {:terminated, session.id})
+      :ok
+    end
   end
 
   defmodule Agent do
@@ -76,14 +107,196 @@ defmodule GenAgent.DeliverTest do
       send(state, {:handled, event})
       {:noreply, state}
     end
+
+    @impl true
+    def handle_info(message, state) do
+      send(state, {:unexpected, message})
+      {:noreply, state}
+    end
   end
 
-  defp start_agent(backend \\ Backend) do
+  defp start_agent(backend \\ Backend, opts \\ []) do
     name = "deliver-#{System.unique_integer([:positive])}"
     module = if backend == Mock, do: TestAgent, else: Agent
-    {:ok, _} = GenAgent.start_agent(module, name: name, backend: backend, observer: self())
+
+    {:ok, _} =
+      GenAgent.start_agent(module, [name: name, backend: backend, observer: self()] ++ opts)
+
     on_exit(fn -> if GenAgent.whereis(name), do: GenAgent.stop(name) end)
     name
+  end
+
+  # Send several requests from one process with deterministic mailbox order.
+  defp submit(name, text, mode \\ :context) do
+    :gen_statem.send_request(GenAgent.whereis(name), {:deliver, text, mode, nil})
+  end
+
+  defp gate(name) do
+    request = submit(name, "gate")
+    assert_receive {:delivery, _, "gate", _, worker}
+    {request, worker}
+  end
+
+  for action <- [:kill, :stop] do
+    test "#{action} during delivery removes the linked worker and closes the session" do
+      name = start_agent(Backend, shutdown: 500)
+      pid = GenAgent.whereis(name)
+      {_, worker} = gate(name)
+      monitor = Process.monitor(worker)
+      assert {:links, links} = Process.info(worker, :links)
+      assert pid in links
+
+      case unquote(action) do
+        :kill -> Process.exit(pid, :kill)
+        :stop -> assert :ok = GenAgent.stop(name)
+      end
+
+      assert_receive {:DOWN, ^monitor, :process, ^worker, _}
+      assert_receive {:terminated, nil}
+      refute_receive {:terminated, _}
+    end
+  end
+
+  test "one worker and sixteen FIFO slots, with immediate overflow" do
+    name = start_agent()
+    {first, worker} = gate(name)
+    requests = for n <- 1..16, do: submit(name, Integer.to_string(n))
+
+    assert {:error, :deliver_busy} =
+             GenAgent.deliver(name, "overflow", mode: :context, timeout: 500)
+
+    refute_received {:delivery, _, _, _, _}
+    send(worker, :release)
+    assert {:reply, {:ok, _}} = :gen_statem.receive_response(first, 500)
+
+    for {request, n} <- Enum.with_index(requests, 1) do
+      assert {:reply, {:ok, _}} = :gen_statem.receive_response(request, 500)
+      assert_receive {:delivery, _, text, _, _}
+      assert text == Integer.to_string(n)
+    end
+
+    refute_received {:delivery, _, "overflow", _, _}
+  end
+
+  test "dead queued callers are dropped before dispatch" do
+    name = start_agent()
+    {_, worker} = gate(name)
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        submit(name, "abandoned")
+        GenAgent.status(name)
+      end)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+    last = submit(name, "last")
+    send(worker, :release)
+    assert {:reply, {:ok, _}} = :gen_statem.receive_response(last, 500)
+    refute_received {:delivery, _, "abandoned", _, _}
+  end
+
+  test "idle context drains in order before the next prompt" do
+    name = start_agent()
+    {_, first} = gate(name)
+    second = submit(name, "gate")
+    assert {:ok, ref} = GenAgent.tell_with_completion(name, "next")
+    assert %{state: :idle, queued: 1} = GenAgent.status(name)
+    assert {:error, :busy} = GenAgent.reset_session(name)
+    send(first, :release)
+    assert_receive {:delivery, _, "gate", [mode: :context, from: nil], worker}
+    assert %{state: :idle, queued: 1} = GenAgent.status(name)
+    refute_received {:prompt, _}
+    send(worker, :release)
+    assert {:reply, {:ok, _}} = :gen_statem.receive_response(second, 500)
+    assert_receive {:prompt, "next"}
+    assert_receive {:gen_agent, :completion, ^name, ^ref, {:ok, _}}
+  end
+
+  test "stream and completion proceed while delivery is blocked" do
+    name = start_agent()
+
+    assert {:ok, ref} =
+             GenAgent.tell_with_completion(name, "hold", self(), 5000, stream_to: self())
+
+    assert_receive {:waiting, task}
+    {first, worker} = gate(name)
+    late = for _ <- 1..3, do: submit(name, "slow", :join)
+    assert %{state: :processing} = GenAgent.status(name)
+    send(task, :release)
+    assert_receive {:gen_agent, :event, ^name, ^ref, %Event{kind: :usage}}
+    assert_receive {:gen_agent, :completion, ^name, ^ref, {:ok, _}}
+    assert Process.alive?(worker)
+    send(worker, :release)
+    assert {:reply, {:ok, _}} = :gen_statem.receive_response(first, 500)
+
+    for id <- late do
+      assert {:reply, {:error, :idle}} = :gen_statem.receive_response(id, 500)
+    end
+
+    refute_received {:delivery, _, "slow", _, _}
+  end
+
+  test "interrupt is prompt even with multiple blocked deliveries" do
+    name = start_agent()
+    assert {:ok, ref} = GenAgent.tell(name, "hold")
+    assert_receive {:waiting, _}
+    {_, worker} = gate(name)
+    for _ <- 1..3, do: submit(name, "slow")
+    assert {:ok, :accepted} = GenAgent.interrupt_request(name, ref, 500)
+    assert {:error, :interrupted} = GenAgent.poll(name, ref)
+    assert Process.alive?(worker)
+  end
+
+  test "the delivery timer does not replace the running turn watchdog" do
+    name = start_agent(Backend, watchdog_ms: 200)
+    assert {:ok, ref} = GenAgent.tell_with_completion(name, "hold")
+    assert_receive {:waiting, _}
+    {_, worker} = gate(name)
+    assert_receive {:gen_agent, :completion, ^name, ^ref, {:error, :timeout}}, 1000
+    assert Process.alive?(worker)
+  end
+
+  test "timeout cannot retract input already handed to the backend and does not replay" do
+    name = start_agent()
+    {request, worker} = gate(name)
+    monitor = Process.monitor(worker)
+    assert {:ok, _} = GenAgent.tell(name, "after timeout")
+
+    assert {:reply, {:error, {:deliver_failed, :timeout}}} =
+             :gen_statem.receive_response(request, 4000)
+
+    assert_receive {:prompt, "after timeout"}
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
+    refute_received {:delivery, _, "gate", _, _}
+    refute_received {:unexpected, _}
+  end
+
+  test "reports a full task supervisor while the only slot runs the prompt" do
+    supervisor = start_supervised!({Task.Supervisor, max_children: 1})
+    name = "capped-#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {Agent, name: name, task_supervisor: supervisor, backend: Backend, observer: self()}
+    )
+
+    assert {:ok, ref} = GenAgent.tell(name, "hold")
+    assert_receive {:waiting, _}
+    assert {:error, {:deliver_failed, :task_supervisor_full}} = GenAgent.deliver(name, "fact")
+    assert {:ok, :accepted} = GenAgent.interrupt_request(name, ref)
+  end
+
+  test "logs callback kind and frames without exception data or provenance" do
+    name = start_agent()
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, _} =
+                 GenAgent.deliver(name, "raise", mode: :context, from: "private source")
+      end)
+
+    assert log =~ "deliver/3 failed (error: RuntimeError)"
+    assert log =~ "deliver_test.exs"
+    refute log =~ "private"
   end
 
   test "joins using the original session across checkpoints and preserves the running request" do
