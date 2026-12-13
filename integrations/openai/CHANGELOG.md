@@ -4,6 +4,13 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.8.2](https://github.com/genagent/gen_agent/compare/gen_agent_openai-v0.8.1...gen_agent_openai-v0.8.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.16 ([9af4703](https://github.com/genagent/gen_agent/commit/9af4703f1c899f9632b3be235e8cb856c01a97c0))
+
 ## [0.8.1](https://github.com/genagent/gen_agent/compare/gen_agent_openai-v0.8.0...gen_agent_openai-v0.8.1) (2026-12-13)
 
 
