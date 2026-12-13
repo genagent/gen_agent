@@ -2253,6 +2253,9 @@ defmodule GenAgent.Server do
         else: data.backend_session
 
     request = if state == :processing, do: %{request | mode: :join}, else: request
+    # Report the mode the backend is actually called with, which can differ
+    # from the mode on arrival when the request waited in the queue.
+    request = %{request | telemetry_mode: request.mode}
 
     case delivery_task(data.task_supervisor, data.name, data.backend, session, request) do
       {:ok, task} ->
