@@ -31,6 +31,13 @@
 
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.11.1](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.11.0...gen_agent_codex-v0.11.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.15 ([a879d77](https://github.com/genagent/gen_agent/commit/a879d7735567ae71a4ec91e1a30f7ade38ed2665))
+
 ## [0.11.0](https://github.com/genagent/gen_agent/compare/gen_agent_codex-v0.10.1...gen_agent_codex-v0.11.0) (2026-12-12)
 
 
