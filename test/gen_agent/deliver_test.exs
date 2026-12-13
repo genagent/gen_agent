@@ -215,7 +215,9 @@ defmodule GenAgent.DeliverTest do
     send(worker, :release)
     assert {:reply, {:ok, _}} = :gen_statem.receive_response(earlier, 500)
     assert_receive {:delivery, "new-id", "earlier", [mode: :context, from: nil], _}
-    assert_receive {[:gen_agent, :input, :delivered], %{bytes: 7}, %{mode: :join}}
+    # Queued during the turn, dispatched after it: telemetry reports the mode
+    # the backend was called with.
+    assert_receive {[:gen_agent, :input, :delivered], %{bytes: 7}, %{mode: :context}}
     assert_receive {:prompt, "chained"}
   end
 

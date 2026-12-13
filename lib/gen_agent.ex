@@ -1150,7 +1150,8 @@ defmodule GenAgent do
   Each worker has two seconds from dispatch. On
   `{:error, {:deliver_failed, :timeout}}` the outcome is unknown. An
   adapter may still deliver input it has received, even on a later turn.
-  On orderly shutdown, active and queued delivery calls receive
+  On any stop that runs the agent's `terminate/3` (an orderly shutdown or a
+  crash, but not an untrappable kill), active and queued delivery calls receive
   `{:error, {:agent_terminated, reason}}`. The active delivery's outcome
   is also unknown. Do not retry blindly.
 
