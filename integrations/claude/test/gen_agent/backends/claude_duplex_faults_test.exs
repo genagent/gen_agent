@@ -17,14 +17,18 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
   #     `:exit` (no reply), `:die` (accepts, then exits), or
   #     `{:output, frames, outcome}` (accepts, then sends `frames` and, unless
   #     `outcome` is `:none`, the turn's `{:duplex_turn, ref, outcome}`).
+  #     Frames are tagged with the turn's ref; `{:other, frame}` is sent tagged
+  #     with another turn's ref, and `{nil, frame}` tagged nil.
+  #   * `busy: n` answers the first `n` sends with `:turn_in_flight`, each
+  #     after sending an earlier turn's frame.
   #
   # A cancel is reported to `script.test`.
   defmodule FakeSession do
     use GenServer
 
-    def init(script), do: {:ok, %{script: script, subscribes: 0}}
+    def init(script), do: {:ok, %{script: script, subscribes: 0, busy: script[:busy] || 0}}
 
-    def handle_call({:subscribe, _pid}, _from, state) do
+    def handle_call({:subscribe, _pid, _mode}, _from, state) do
       state = %{state | subscribes: state.subscribes + 1}
 
       case {state.script[:subscribe], state.subscribes} do
@@ -32,6 +36,14 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
         {:exit_second, 2} -> {:stop, :normal, state}
         _other -> {:reply, :ok, state}
       end
+    end
+
+    def handle_call({:send_async, _prompt, caller, _timeout}, _from, %{busy: busy} = state)
+        when busy > 0 do
+      earlier = %{"type" => "assistant", "message" => %{"content" => [stale_text()]}}
+      send(caller, {:claude, make_ref(), {:assistant, earlier}})
+      error = %ClaudeWrapper.Error{kind: :turn_in_flight, message: "busy"}
+      {:reply, {:error, error}, %{state | busy: busy - 1}}
     end
 
     def handle_call({:send_async, _prompt, caller, _timeout}, _from, state) do
@@ -61,10 +73,17 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
     def handle_call(_request, _from, state), do: {:reply, :ok, state}
 
     def handle_info({:output, caller, ref, frames, outcome}, state) do
-      Enum.each(frames, &send(caller, {:claude, &1}))
+      Enum.each(frames, fn
+        {:other, frame} -> send(caller, {:claude, make_ref(), frame})
+        {nil, frame} -> send(caller, {:claude, nil, frame})
+        frame -> send(caller, {:claude, ref, frame})
+      end)
+
       if outcome != :none, do: send(caller, {:duplex_turn, ref, outcome})
       {:noreply, state}
     end
+
+    def stale_text, do: %{"type" => "text", "text" => "STALE"}
   end
 
   defp session(start_fn) do
@@ -97,7 +116,13 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
     session |> events() |> terminal_error() |> kind_and_message()
   end
 
-  defp result(text), do: %ClaudeWrapper.Result{result: text, session_id: "fault-session"}
+  defp result(text) do
+    ClaudeWrapper.Result.from_json(%{
+      "type" => "result",
+      "result" => text,
+      "session_id" => "fault-session"
+    })
+  end
 
   describe "a turn's send" do
     test "a closed session fails the turn as :duplex_closed" do
@@ -166,6 +191,51 @@ defmodule GenAgent.Backends.ClaudeDuplexFaultsTest do
 
       assert %GenAgent.Event{kind: :result, data: %{session_id: "fault-session"}} =
                List.last(events)
+    end
+
+    test "frames of other turns and of no turn are ignored and not left queued" do
+      stale = %{"type" => "assistant", "message" => %{"content" => [FakeSession.stale_text()]}}
+
+      fresh = %{
+        "type" => "assistant",
+        "message" => %{"content" => [%{"type" => "text", "text" => "FRESH"}]}
+      }
+
+      frames = [
+        {:other, {:assistant, stale}},
+        {nil, {:assistant, stale}},
+        {:assistant, fresh},
+        {:other, {:result, result("STALE")}},
+        {:result, result("done")},
+        {nil, {:unsolicited_result, result("STALE")}}
+      ]
+
+      events = events(scripted(%{send: {:output, frames, {:ok, result("done")}}}))
+
+      assert [%GenAgent.Event{kind: :text, data: %{text: "FRESH"}} | _] = events
+      assert %GenAgent.Event{kind: :result, data: %{text: "done"}} = List.last(events)
+      refute inspect(events) =~ "STALE"
+      refute_received {:claude, _turn, _frame}
+    end
+
+    test "an earlier turn's frames sent while the session is busy are dropped" do
+      session = scripted(%{busy: 2, send: {:output, [{:result, result("done")}], :none}})
+      events = events(session)
+
+      assert [%GenAgent.Event{kind: :result, data: %{text: "done"}}] =
+               Enum.reject(events, &(&1.kind in [:usage, :session]))
+
+      refute inspect(events) =~ "STALE"
+      refute_received {:claude, _turn, _frame}
+    end
+
+    test "the result event carries the CLI's result line" do
+      line = %{"type" => "result", "result" => "", "session_id" => "s", "custom" => 1}
+      result = ClaudeWrapper.Result.from_json(line)
+      events = events(scripted(%{send: {:output, [{:result, result}], :none}}))
+
+      assert %GenAgent.Event{kind: :result, data: %{raw: raw}} = List.last(events)
+      assert raw == line
     end
 
     test "a turn stopped before its outcome is cancelled" do

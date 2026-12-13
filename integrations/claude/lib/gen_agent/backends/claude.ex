@@ -135,13 +135,17 @@ defmodule GenAgent.Backends.Claude do
       `:permission_mode` or `:allowed_tools` for the tools it needs, as in
       `:per_turn` mode.
 
-  Known limitation: the CLI's frames carry no turn identity, so a turn drops
-  every frame queued when its prompt is accepted, as belonging to earlier
-  (interrupted) turns. If the turn's own first frames are already queued by
-  then, because the prompt task stalled for longer than the CLI's round trip,
-  their text and tool events are lost; the turn's result is still recovered.
-  genagent/claude_wrapper_ex#383 tags frames with their turn and will remove
-  this.
+    * Turn attribution: a turn reads only the frames `ClaudeWrapper.DuplexSession`
+      tags with that turn (`subscribe(pid, tag_turns: true)`), so frames of
+      an earlier, interrupted turn and frames outside any turn are ignored,
+      however late the prompt task reads them.
+
+  Known limitation: the wrapper attributes frames as documented under
+  "Turn-tagged subscriptions" in `ClaudeWrapper.DuplexSession`. An
+  interrupted turn keeps its tag until its result, but the CLI does not
+  identify every frame: one without a message id that the session processes
+  after the next turn has become active is tagged with that turn, and is
+  then part of it.
   """
 
   @behaviour GenAgent.Backend
@@ -1016,7 +1020,9 @@ defmodule GenAgent.Backends.Claude do
 
     result =
       try do
-        :ok = DuplexSession.subscribe(pid)
+        # Subscribed before the send, so none of this turn's frames is missed.
+        # Each frame carries the ref of the turn it belongs to (nil for none).
+        :ok = DuplexSession.subscribe(pid, tag_turns: true)
         send_turn(holder, pid, prompt, timeout, deadline)
       catch
         :exit, _reason -> {:error, :closed}
@@ -1041,7 +1047,6 @@ defmodule GenAgent.Backends.Claude do
   defp send_turn(holder, pid, prompt, timeout, deadline, marked? \\ false) do
     case DuplexSession.send_async(pid, prompt, timeout) do
       {:ok, ref} ->
-        drop_earlier_frames()
         {:ok, ref}
 
       {:error, %ClaudeWrapper.Error{kind: :turn_in_flight}} ->
@@ -1051,6 +1056,9 @@ defmodule GenAgent.Backends.Claude do
         unless marked?, do: Duplex.busy(holder, pid)
 
         if System.monotonic_time(:millisecond) < deadline do
+          # No frame can be this turn's before its send is accepted, so the
+          # interrupted turn's frames are dropped while waiting.
+          drop_frames()
           Process.sleep(@settle_retry_ms)
           send_turn(holder, pid, prompt, timeout, deadline, true)
         else
@@ -1067,41 +1075,26 @@ defmodule GenAgent.Backends.Claude do
     :exit, _reason -> {:error, :closed}
   end
 
-  # Frames that reached this process between subscribe and the send's reply
-  # belong to earlier turns: an interrupted turn settling, or a turn the CLI
-  # started on its own. The session writes the prompt and replies to
-  # send_async in one call, and handles the CLI's output for it only in later
-  # messages, which it sends after that reply. So every frame in the mailbox
-  # when the reply is received is an earlier one.
-  #
-  # Known gap: the drain runs just after the reply is received, so frames of
-  # this turn are drained too if they are already queued by then (this process
-  # stalled for longer than the CLI's round trip). Its result is recovered
-  # from the turn's own {:duplex_turn, ref, _} reply (next_turn_events/1), but
-  # its text and tool events are lost. Frames carry no turn identity to tell
-  # them apart; genagent/claude_wrapper_ex#383 tags frames with their turn,
-  # which is the real fix.
-  defp drop_earlier_frames do
-    receive do
-      {:claude, _frame} -> drop_earlier_frames()
-    after
-      0 -> :ok
-    end
-  end
-
+  # Frames are read in arrival order. Those tagged with another turn's ref (an
+  # interrupted turn settling) or nil (outside any turn, such as a turn the CLI
+  # started on its own) are discarded as they arrive, so the mailbox holds only
+  # frames not yet read. The process is subscribed only until close_turn/1.
   defp next_turn_events({:turn, pid, mref, ref} = state) do
     receive do
-      {:claude, {:result, %Result{} = result}} ->
+      {:claude, ^ref, {:result, %Result{} = result}} ->
         {[result_stream_event(result)], {:done, pid, mref}}
 
-      {:claude, frame} ->
+      {:claude, ^ref, frame} ->
         {frame_stream_events(frame), state}
+
+      {:claude, _other_turn, _frame} ->
+        {[], state}
 
       {:duplex_turn, ^ref, {:error, error}} ->
         {[duplex_error_event(turn_error(error))], {:done, pid, mref}}
 
-      # The session broadcasts the result before this reply, so this arrives
-      # first only if the result frame was drained (see drop_earlier_frames/0).
+      # The session broadcasts the turn's result before this reply, so this
+      # completes the turn only if that frame was not tagged with its ref.
       {:duplex_turn, ^ref, {:ok, %Result{} = result}} ->
         {[result_stream_event(result)], {:done, pid, mref}}
 
@@ -1127,9 +1120,21 @@ defmodule GenAgent.Backends.Claude do
 
   defp close_turn({:failed, pid, mref, _reason}), do: close_turn({:done, pid, mref})
 
+  # The session sends no frame after its unsubscribe reply, and the frames it
+  # sent before are already queued here, so none is left behind in a process
+  # that outlives the turn.
   defp close_turn({:done, pid, mref}) do
     if mref, do: Process.demonitor(mref, [:flush])
     safe_call(fn -> DuplexSession.unsubscribe(pid) end)
+    drop_frames()
+  end
+
+  defp drop_frames do
+    receive do
+      {:claude, _turn, _frame} -> drop_frames()
+    after
+      0 -> :ok
+    end
   end
 
   defp safe_call(fun) do
@@ -1157,26 +1162,8 @@ defmodule GenAgent.Backends.Claude do
   # Unsolicited results, rate limits, transport and control notices.
   defp frame_stream_events(_frame), do: []
 
-  # The result line as the CLI wrote it, rebuilt from the parsed fields.
-  # Result.from_json/1 turns an absent "result" into "", so "" is left out: the
-  # translator reads both alike for text, but tells a missing resume target
-  # (no "result") from other failures only when the key is absent.
-  defp result_stream_event(%Result{} = result) do
-    data =
-      result.extra
-      |> Map.merge(%{
-        "type" => "result",
-        "result" => if(result.result != "", do: result.result),
-        "session_id" => result.session_id,
-        "total_cost_usd" => result.cost_usd,
-        "duration_ms" => result.duration_ms,
-        "num_turns" => result.num_turns,
-        "is_error" => result.is_error
-      })
-      |> Map.reject(fn {_key, value} -> is_nil(value) end)
-
-    %StreamEvent{type: "result", data: data}
-  end
+  # The result line as the CLI wrote it, as in :per_turn mode.
+  defp result_stream_event(%Result{raw: raw}), do: %StreamEvent{type: "result", data: raw}
 
   # A terminal error for the translator. The reason carries no CLI output.
   defp duplex_error_event(reason) do
