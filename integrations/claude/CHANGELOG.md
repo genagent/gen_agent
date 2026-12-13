@@ -33,6 +33,18 @@ Changes:
 * Fix `nil` list options, map `:env` and atom variable names raising on every turn.
 * **deps:** admit GenAgent core 0.10.x while retaining existing supported core ranges.
 
+## [0.10.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.9.0...gen_agent_claude-v0.10.0) (2026-12-13)
+
+
+### Features
+
+* **claude:** let a host answer tool permission requests in duplex mode ([e691679](https://github.com/genagent/gen_agent/commit/e6916798ac89817cdaf14d95fd5d18ae5bf3057c))
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.16 ([9af4703](https://github.com/genagent/gen_agent/commit/9af4703f1c899f9632b3be235e8cb856c01a97c0))
+
 ## [0.9.0](https://github.com/genagent/gen_agent/compare/gen_agent_claude-v0.8.0...gen_agent_claude-v0.9.0) (2026-12-13)
 
 
