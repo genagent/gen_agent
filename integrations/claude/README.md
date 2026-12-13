@@ -429,7 +429,9 @@ deny does not ask. An unanswered request holds the turn until
 and the turn watchdog and `:timeout` keep running meanwhile. Each request is
 answered at most once; requests are dropped when the turn ends or is
 interrupted, the session is reset or the CLI exits. At most 16 are held, a
-deny reason is limited to 1 KiB, and tool input can be sensitive. See
+deny reason is limited to 1 KiB, and tool input can be sensitive. The model is
+not told when `{:allow, other_input}` replaced its input: it reports the
+command it asked for. See
 "Permission requests" in `GenAgent.Backends.Claude` for the error shapes.
 
 See `GenAgent.Backends.Claude` for the full module docs.
