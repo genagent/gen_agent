@@ -408,6 +408,32 @@ starts a CLI process, returns `{:error, :unsupported}` in `:per_turn` mode,
 and limits text to 8 KiB. See "Delivering input" in
 `GenAgent.Backends.Claude` for the error shapes.
 
+### Permission requests
+
+By default a duplex session denies every tool permission request. With
+`permission_requests: :ask` (and `mode: :duplex`) it holds them for you to
+answer, using GenAgent core versions that have `GenAgent.pending_requests/2`
+and `GenAgent.respond/4`:
+
+```elixir
+{:ok, [request | _]} = GenAgent.pending_requests(name)
+# %GenAgent.Request{kind: :tool_permission, tool: "Bash", input: %{...}}
+
+:ok = GenAgent.respond(name, request.id, :allow)
+# or {:allow, other_input}, or {:deny, "not on this host"}
+```
+
+A tool that `:permission_mode`, `:allowed_tools` or settings already allow or
+deny does not ask. An unanswered request holds the turn until
+`:permission_request_timeout_ms` (default 120000) passes, when it is denied,
+and the turn watchdog and `:timeout` keep running meanwhile. Each request is
+answered at most once; requests are dropped when the turn ends or is
+interrupted, the session is reset or the CLI exits. At most 16 are held, a
+deny reason is limited to 1 KiB, and tool input can be sensitive. The model is
+not told when `{:allow, other_input}` replaced its input: it reports the
+command it asked for. See
+"Permission requests" in `GenAgent.Backends.Claude` for the error shapes.
+
 See `GenAgent.Backends.Claude` for the full module docs.
 
 ## Event translation
@@ -556,7 +582,7 @@ default. They burn real tokens -- keep them cheap.
 
 ## Core compatibility
 
-The Hex dependency supports GenAgent core 0.6.x through 0.15.x. Source
+The Hex dependency supports GenAgent core 0.6.x through 0.16.x. Source
 checkouts continue to use the local core path.
 
 
