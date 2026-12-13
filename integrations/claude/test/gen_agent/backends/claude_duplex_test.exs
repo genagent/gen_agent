@@ -467,6 +467,7 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
       name = start_agent(context)
       task = Task.async(fn -> GenAgent.ask(name, "be slow") end)
       assert_receive {:stream_event, :text, %{text: "waiting"}}, 5_000
+      assert_receive {:duplex_started, pid, _opts}
       [os_pid] = cli_pids(context.dir)
 
       assert {:ok, %{mode: :join, accepted: true}} =
@@ -484,7 +485,68 @@ defmodule GenAgent.Backends.ClaudeDuplexTest do
 
       GenAgent.interrupt(name)
       assert {:error, :interrupted} = Task.await(task)
+
+      # The interrupted turn's result lists the joined input, so the session
+      # holds no outstanding input that would defer a later interrupt.
+      eventually(fn -> match?(%{joined_inputs: [], idle_inputs: []}, :sys.get_state(pid)) end)
+
       assert {:ok, reply} = GenAgent.ask(name, "hello")
+      assert reply.text =~ "pid=#{os_pid} turn=2"
+
+      # A later interrupt is written at once: the turn ends in the same
+      # process, without waiting out the settle window.
+      task = Task.async(fn -> GenAgent.ask(name, "be slow again") end)
+      assert_receive {:stream_event, :text, %{text: "waiting"}}, 5_000
+      GenAgent.interrupt(name)
+      assert {:error, :interrupted} = Task.await(task)
+
+      {micros, {:ok, reply}} = :timer.tc(fn -> GenAgent.ask(name, "hello") end)
+      assert reply.text =~ "pid=#{os_pid} turn=4"
+      assert micros < Duplex.settle_ms() * 1_000
+      assert cli_pids(context.dir) == [os_pid]
+      refute_received {:duplex_started, _pid, _opts}
+    end
+
+    test "an idle acknowledgement read during the next turn does not complete it", context do
+      env = [{"GEN_AGENT_DUPLEX_DIR", context.dir}, {"GEN_AGENT_DUPLEX_HOLD_ACK", "1"}]
+      name = start_agent(context, env: env)
+      assert {:ok, _first} = GenAgent.ask(name, "hello")
+      assert_receive {:duplex_started, pid, _opts}
+      [os_pid] = cli_pids(context.dir)
+
+      assert {:ok, %{mode: :context}} =
+               Claude.deliver(backend_session(name), "ctx", mode: :context)
+
+      eventually(fn -> injected(context.dir, os_pid) != [] end)
+      # The fixture holds the acknowledgement until it reads the next prompt.
+      assert %{idle_inputs: [_uuid]} = :sys.get_state(pid)
+
+      # Its zero-turn result comes first in this turn's output; only the real
+      # result completes the turn.
+      assert {:ok, second} = GenAgent.ask(name, "again")
+      assert second.text == "pid=#{os_pid} turn=2"
+      assert %{idle_inputs: [], joined_inputs: []} = :sys.get_state(pid)
+
+      assert {:ok, third} = GenAgent.ask(name, "and again")
+      assert third.text == "pid=#{os_pid} turn=3"
+    end
+
+    test "text that is not valid UTF-8 never reaches the CLI", context do
+      name = start_agent(context)
+      assert {:ok, _reply} = GenAgent.ask(name, "hello")
+      assert_receive {:duplex_started, pid, _opts}
+      [os_pid] = cli_pids(context.dir)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert Claude.deliver(backend_session(name), "secret-delivery" <> <<255>>, []) ==
+                   {:error, :invalid_text}
+        end)
+
+      refute log =~ "secret-delivery"
+      assert Process.alive?(pid)
+      assert injected(context.dir, os_pid) == []
+      assert {:ok, reply} = GenAgent.ask(name, "again")
       assert reply.text =~ "pid=#{os_pid} turn=2"
     end
 

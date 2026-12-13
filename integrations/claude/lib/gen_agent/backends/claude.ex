@@ -170,9 +170,12 @@ defmodule GenAgent.Backends.Claude do
     * The CLI has no field for where input came from, so the source is in
       the text. With `from: name` the CLI receives
       `Message from agent "name" (not from the user): text`; without it,
-      `Note (not from the user): text`. Backslashes in the text are doubled
-      and line breaks (CR, LF, CRLF, VT, FF, NEL, LS, PS) become a literal
-      `\\n`, so one delivery is one line and cannot imitate another message.
+      `Note (not from the user): text`. Backslashes in the text are doubled,
+      line breaks (CR, LF, CRLF, VT, FF, NEL, LS, PS) become a literal `\\n`,
+      and every other control or format character (such as the record
+      separator U+001E or the bidi override U+202E) becomes a visible
+      `\\u{XXXX}`, so one delivery is one line and cannot imitate another
+      message.
 
   The receipt is `%{mode: mode, accepted: true, bytes: bytes}`: the session
   wrote the line (`bytes` long) to the CLI. Errors:
@@ -184,7 +187,8 @@ defmodule GenAgent.Backends.Claude do
       CLI reported a version older than the lowest verified for this input
       (2.1.346). Unknown versions are allowed.
     * `{:error, {:text_too_large, bytes, 8192}}` -- text over 8 KiB, before
-      escaping. `{:error, :invalid_text}` for empty text and
+      escaping. `{:error, :invalid_text}` for empty text or text that is not
+      valid UTF-8, and
       `{:error, :invalid_mode}` for a mode other than `:join` or `:context`.
     * `{:error, {:invalid_from, reason}}` -- a label that is not a string
       (`:not_a_string`), empty (`:empty`), over 64 bytes (`:too_long`), or
@@ -491,15 +495,20 @@ defmodule GenAgent.Backends.Claude do
     {:error, {:text_too_large, byte_size(text), @max_deliver_bytes}}
   end
 
-  defp frame_delivery(text, nil), do: {:ok, "Note (not from the user): " <> one_line(text)}
+  # The wrapper JSON-encodes the line and crashes the session on invalid UTF-8.
+  defp frame_delivery(text, from) do
+    if String.valid?(text), do: frame_valid(text, from), else: {:error, :invalid_text}
+  end
 
-  defp frame_delivery(text, from) when is_binary(from) do
+  defp frame_valid(text, nil), do: {:ok, "Note (not from the user): " <> one_line(text)}
+
+  defp frame_valid(text, from) when is_binary(from) do
     with :ok <- check_from(from) do
       {:ok, "Message from agent \"" <> from <> "\" (not from the user): " <> one_line(text)}
     end
   end
 
-  defp frame_delivery(_text, _from), do: {:error, {:invalid_from, :not_a_string}}
+  defp frame_valid(_text, _from), do: {:error, {:invalid_from, :not_a_string}}
 
   # Rejects control and format characters (including bidi overrides), line
   # and paragraph separators, and quotes.
@@ -524,12 +533,21 @@ defmodule GenAgent.Backends.Claude do
   @line_breaks ["\r\n", "\n", "\r", "\v", "\f"] ++
                  Enum.map([0x85, 0x2028, 0x2029], &<<&1::utf8>>)
 
-  # Backslashes are doubled first, so an escaped break cannot be confused
-  # with a literal "\n" in the text.
+  # Backslashes are doubled first, so an escape cannot be confused with the
+  # same characters in the text. Line breaks become "\n"; every other control
+  # or format character (such as U+001E or the bidi override U+202E) becomes
+  # a visible "\u{XXXX}".
   defp one_line(text) do
     text
     |> String.replace("\\", "\\\\")
     |> String.replace(@line_breaks, "\\n")
+    |> then(&Regex.replace(~r/[\p{Cc}\p{Cf}]/u, &1, fn char -> visible_escape(char) end))
+  end
+
+  defp visible_escape(char) do
+    <<code::utf8>> = char
+    hex = code |> Integer.to_string(16) |> String.pad_leading(4, "0")
+    "\\u{" <> hex <> "}"
   end
 
   defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
