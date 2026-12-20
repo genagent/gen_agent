@@ -103,6 +103,13 @@ Submission reserves a per-token ordinal even when the child rejects it; the
 `:dispatch, :rejected` event carries that ordinal and ref. Guard-time rejection
 has neither. Accepted dispatch ordinals can therefore have gaps.
 
+## [0.8.5](https://github.com/genagent/gen_agent/compare/gen_agent_ensemble-v0.8.4...gen_agent_ensemble-v0.8.5) (2026-12-20)
+
+
+### Bug Fixes
+
+* **adapters:** admit core 0.16 ([9af4703](https://github.com/genagent/gen_agent/commit/9af4703f1c899f9632b3be235e8cb856c01a97c0))
+
 ## [0.8.4](https://github.com/genagent/gen_agent/compare/gen_agent_ensemble-v0.8.3...gen_agent_ensemble-v0.8.4) (2026-12-13)
 
 
